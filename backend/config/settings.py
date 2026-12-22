@@ -125,8 +125,6 @@ USE_I18N = True
 USE_TZ = True
 
 STATIC_URL = "/static/"
-STATIC_ROOT = BASE_DIR / "staticfiles"
-STATICFILES_DIRS = [FRONTEND_DIST] if not DEBUG else []
 
 MEDIA_URL = "/media/"
 MEDIA_ROOT = DATA_DIR / "media"
@@ -136,6 +134,10 @@ DEFAULT_AUTO_FIELD = "django.db.models.BigAutoField"
 FRONTEND_DIST = Path(
     os.getenv("FRONTEND_DIST", str(PROJECT_ROOT / "frontend" / "dist"))
 )
+
+# Static files
+STATIC_ROOT = BASE_DIR / "staticfiles"
+STATICFILES_DIRS = [FRONTEND_DIST] if not DEBUG else []
 
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": [],
