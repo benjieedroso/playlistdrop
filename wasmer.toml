@@ -1,15 +1,15 @@
+[project]
+name = "playlistdrop-backend"
+
 [build]
 provider = "docker"
 dockerfile = "Dockerfile"
 context = "."
 
 [deploy]
-# Single worker process (required for in-memory job tracking)
 replicas = 1
 
 [env]
-# These can be overridden in dashboard
 DJANGO_DEBUG = "false"
 PLAYLISTDROP_DATA_DIR = "/data"
 YTDLP_JS_RUNTIME = "node"
-PORT = "8000"
