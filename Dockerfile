@@ -26,8 +26,9 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 
 # Node.js is required at runtime so yt-dlp can solve YouTube challenges.
 # FFmpeg is required for audio conversion (replaces imageio-ffmpeg).
+# aria2c is used as external downloader for yt-dlp (multi-connection, faster).
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates curl gnupg ffmpeg \
+    && apt-get install -y --no-install-recommends ca-certificates curl gnupg ffmpeg aria2 \
     && curl -fsSL https://deb.nodesource.com/setup_22.x | bash - \
     && apt-get install -y --no-install-recommends nodejs \
     && rm -rf /var/lib/apt/lists/*

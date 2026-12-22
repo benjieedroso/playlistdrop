@@ -186,7 +186,7 @@ YTDLP_JS_RUNTIME = os.getenv("YTDLP_JS_RUNTIME", "auto").strip().lower()
 YTDLP_REMOTE_COMPONENTS = env_list("YTDLP_REMOTE_COMPONENTS", ["ejs:github"])
 
 # How many search results are considered for each track.
-YTDLP_SEARCH_RESULTS = env_int("YTDLP_SEARCH_RESULTS", 6, minimum=1)
+YTDLP_SEARCH_RESULTS = env_int("YTDLP_SEARCH_RESULTS", 4, minimum=1)
 
 # Keep test runs out of the real rotating log file.
 TESTING = sys.argv[1:2] == ["test"]
