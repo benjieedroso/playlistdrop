@@ -137,7 +137,11 @@ FRONTEND_DIST = Path(
 
 # Static files
 STATIC_ROOT = BASE_DIR / "staticfiles"
-STATICFILES_DIRS = [FRONTEND_DIST] if not DEBUG else []
+# Only add FRONTEND_DIST if it exists (avoids warnings in build environments)
+_static_dirs = []
+if not DEBUG and FRONTEND_DIST.exists():
+    _static_dirs.append(FRONTEND_DIST)
+STATICFILES_DIRS = _static_dirs
 
 REST_FRAMEWORK = {
     "DEFAULT_AUTHENTICATION_CLASSES": [],
