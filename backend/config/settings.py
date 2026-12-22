@@ -23,9 +23,13 @@ def env_bool(name: str, default: bool) -> bool:
     return value.strip().lower() in {"1", "true", "yes", "on"}
 
 
-def env_int(name: str, default: int, minimum: int = 1) -> int:
+def env_int(name: str, default: int, minimum: int = 1, maximum: int | None = None) -> int:
     try:
-        return max(minimum, int(os.getenv(name, str(default))))
+        val = int(os.getenv(name, str(default)))
+        val = max(minimum, val)
+        if maximum is not None:
+            val = min(maximum, val)
+        return val
     except (TypeError, ValueError):
         return default
 
