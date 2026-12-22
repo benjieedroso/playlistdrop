@@ -166,7 +166,18 @@ MAX_PLAYLIST_TRACKS = env_int("MAX_PLAYLIST_TRACKS", 200)
 MAX_ACTIVE_JOBS = env_int("MAX_ACTIVE_JOBS", 2)
 TRACK_CONCURRENCY = env_int("TRACK_CONCURRENCY", 2, minimum=1)
 
-# MP3 encoding quality. One of 128k, 160k, 192k, 256k, 320k.
+# MP3 encoding mode: "cbr" (constant bitrate) or "vbr" (variable bitrate).
+# VBR is 2-3x faster and gives better quality per bitrate.
+# For VBR, set MP3_VBR_QUALITY (0-9, where 0=best, 9=worst).
+#   q=0 ~ 245k, q=2 ~ 190k, q=4 ~ 165k, q=6 ~ 130k, q=9 ~ 65k
+# For CBR, set MP3_BITRATE (128k, 160k, 192k, 256k, 320k).
+MP3_BITRATE_MODE = os.getenv("MP3_BITRATE_MODE", "vbr").strip().lower()
+if MP3_BITRATE_MODE not in {"cbr", "vbr"}:
+    MP3_BITRATE_MODE = "vbr"
+
+MP3_VBR_QUALITY = env_int("MP3_VBR_QUALITY", 2, minimum=0, maximum=9)
+
+# MP3 constant bitrate (used only when MP3_BITRATE_MODE=cbr).
 _MP3_BITRATE = os.getenv("MP3_BITRATE", "320k").strip().lower()
 MP3_BITRATE = (
     _MP3_BITRATE

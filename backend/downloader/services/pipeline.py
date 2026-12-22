@@ -486,10 +486,38 @@ def _search_candidates_safe(track: Track, cancel_event: threading.Event) -> list
         return []
 
 
-def run_track(track_id, cancel_event: threading.Event, pre_candidates: list[dict[str, Any]] | None = None) -> None:
-    """Process one track from start to finish. Never raises for track-level errors."""
+def _search_candidates_safe(track: Track, cancel_event: threading.Event) -> list[dict[str, Any]]:
+    """Wrapper for search_candidates that returns empty list on failure instead of raising."""
+    try:
+        return search_candidates(track, cancel_event)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Search failed for track %s: %s", track.id, exc)
+        return []
+
+
+def _cancel_remaining_tracks(job_id, cancel_event: threading.Event) -> None:
+    """Mark all non-terminal tracks as cancelled."""
+    Track.objects.filter(
+        job_id=job_id,
+        status__in=[
+            TrackStatus.QUEUED,
+            TrackStatus.SEARCHING,
+            TrackStatus.DOWNLOADING,
+            TrackStatus.CONVERTING,
+        ],
+    ).update(
+        status=TrackStatus.CANCELLED,
+        stage="Stopped",
+        progress=0.0,
+        updated_at=timezone.now(),
+    )
+
+
+def _download_track(
+    track_id, cancel_event: threading.Event, pre_candidates: list[dict[str, Any]] | None = None
+) -> tuple[Path, dict[str, Any], dict[str, Any]] | None:
+    """Phase 2: Download audio for one track. Returns (raw_path, chosen_candidate, chosen_info)."""
     close_old_connections()
-    tmp_mp3: Path | None = None
     raw_dir: Path | None = None
     job_id = None
 
@@ -497,13 +525,13 @@ def run_track(track_id, cancel_event: threading.Event, pre_candidates: list[dict
         try:
             track = Track.objects.select_related("job").get(pk=track_id)
         except Track.DoesNotExist:
-            return
+            return None
         job = track.job
         job_id = job.id
 
         if cancel_event.is_set():
             _mark_cancelled(track.id)
-            return
+            return None
 
         job.tracks_dir.mkdir(parents=True, exist_ok=True)
         job.job_dir.mkdir(parents=True, exist_ok=True)
@@ -575,6 +603,83 @@ def run_track(track_id, cancel_event: threading.Event, pre_candidates: list[dict
         )
         _update_track(
             track.id,
+            status=TrackStatus.DOWNLOADING,
+            stage="Downloaded preparing MP3",
+            progress=88.0,
+            youtube_id=chosen["id"],
+            youtube_title=youtube_title[:500],
+            youtube_url=chosen["url"],
+        )
+
+        logger.info("Track %s downloaded: %s", track.id, raw_path)
+        return raw_path, chosen, chosen_info
+    except TrackCancelled:
+        _mark_cancelled(track_id)
+        return None
+    except TrackFailed as exc:
+        _update_track(
+            track_id,
+            status=TrackStatus.FAILED,
+            stage="Failed",
+            progress=0.0,
+            error=str(exc)[:500],
+        )
+        logger.info("Track %s failed: %s", track_id, exc)
+        return None
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("Unexpected error while downloading track %s", track_id)
+        try:
+            _update_track(
+                track_id,
+                status=TrackStatus.FAILED,
+                stage="Failed",
+                progress=0.0,
+                error=_friendly_error(exc),
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("Could not record failure for track %s", track_id)
+        return None
+    finally:
+        if raw_dir is not None:
+            # Don't delete raw_dir here - convert phase needs it
+            pass
+        if job_id is not None:
+            try:
+                _refresh_job_counts(job_id)
+            except Exception:  # noqa: BLE001
+                logger.exception("Could not refresh counts for job %s", job_id)
+        close_old_connections()
+
+
+def _convert_and_tag_track(
+    track_id,
+    cancel_event: threading.Event,
+    raw_path: Path,
+    chosen: dict[str, Any],
+    chosen_info: dict[str, Any],
+) -> None:
+    """Phase 3: Convert to MP3, tag with ID3, and move to final location."""
+    close_old_connections()
+    tmp_mp3: Path | None = None
+    job_id = None
+
+    try:
+        try:
+            track = Track.objects.select_related("job").get(pk=track_id)
+        except Track.DoesNotExist:
+            return
+        job = track.job
+        job_id = job.id
+
+        if cancel_event.is_set():
+            _mark_cancelled(track.id)
+            return
+
+        youtube_title = " ".join(
+            str(chosen_info.get("title") or chosen.get("title") or "").split()
+        )
+        _update_track(
+            track.id,
             status=TrackStatus.CONVERTING,
             stage="Converting to MP3",
             progress=91.0,
@@ -585,7 +690,7 @@ def run_track(track_id, cancel_event: threading.Event, pre_candidates: list[dict
 
         filename = build_track_filename(track.position, track.artists or [], track.title)
         tmp_mp3 = job.tracks_dir / f".{track.id}.tmp.mp3"
-        convert_to_mp3(raw_path, tmp_mp3, bitrate=job.mp3_bitrate or settings.MP3_BITRATE)
+        convert_to_mp3(raw_path, tmp_mp3)
 
         if cancel_event.is_set():
             raise TrackCancelled()
@@ -619,40 +724,33 @@ def run_track(track_id, cancel_event: threading.Event, pre_candidates: list[dict
                     album=album_name,
                     track_number=track.position,
                     total_tracks=max(job.total_tracks, track.position),
-                    cover_bytes=None,
+                    cover_bytes=cover_bytes,
                 )
             except Exception:  # noqa: BLE001
                 logger.exception("ID3 tagging failed completely for track %s", track.id)
 
-        _progress_update(track.id, stage="Finishing MP3", progress=97.0)
+        if cancel_event.is_set():
+            raise TrackCancelled()
 
-        destination = job.tracks_dir / filename
-        move_into_place(tmp_mp3, destination)
-        tmp_mp3 = None
-        file_size = destination.stat().st_size
-        completed_at = timezone.now()
         _update_track(
             track.id,
             status=TrackStatus.COMPLETED,
-            stage="Ready",
+            stage="Completed",
             progress=100.0,
-            error="",
             filename=filename,
-            file_size=file_size,
-            completed_at=completed_at,
-        )
-        logger.info(
-            "Track %s completed: %s (%s bytes)", track.id, filename, file_size
+            file_size=tmp_mp3.stat().st_size if tmp_mp3.is_file() else 0,
+            completed_at=timezone.now(),
         )
 
+        final_path = job.tracks_dir / filename
+        move_into_place(tmp_mp3, final_path)
+        tmp_mp3 = None  # Prevent cleanup
+
+        logger.info("Track %s completed: %s (%s bytes)", track.id, filename, final_path.stat().st_size)
     except TrackCancelled:
-        if tmp_mp3 is not None:
-            tmp_mp3.unlink(missing_ok=True)
-        if track_id is not None:
-            _mark_cancelled(track_id)
+        _mark_cancelled(track_id)
+        return
     except TrackFailed as exc:
-        if tmp_mp3 is not None:
-            tmp_mp3.unlink(missing_ok=True)
         _update_track(
             track_id,
             status=TrackStatus.FAILED,
@@ -664,7 +762,7 @@ def run_track(track_id, cancel_event: threading.Event, pre_candidates: list[dict
     except Exception as exc:  # noqa: BLE001
         if tmp_mp3 is not None:
             tmp_mp3.unlink(missing_ok=True)
-        logger.exception("Unexpected error while processing track %s", track_id)
+        logger.exception("Unexpected error while converting/tagging track %s", track_id)
         try:
             _update_track(
                 track_id,
@@ -675,11 +773,16 @@ def run_track(track_id, cancel_event: threading.Event, pre_candidates: list[dict
             )
         except Exception:  # noqa: BLE001
             logger.exception("Could not record failure for track %s", track_id)
+        return None
     finally:
         if tmp_mp3 is not None:
             tmp_mp3.unlink(missing_ok=True)
-        if raw_dir is not None:
-            shutil.rmtree(raw_dir, ignore_errors=True)
+        # Clean up raw_dir after successful convert
+        if raw_path and raw_path.parent.exists():
+            try:
+                shutil.rmtree(raw_path.parent, ignore_errors=True)
+            except Exception:  # noqa: BLE001
+                pass
         if job_id is not None:
             try:
                 _refresh_job_counts(job_id)
@@ -782,57 +885,85 @@ def process_job(job_id, cancel_event: threading.Event) -> None:
                         )
                 except Exception as exc:  # noqa: BLE001
                     logger.exception("Search failed for track %s", track_id)
-                    # Will be handled in run_track
+                    # Will be handled in download phase
 
         if cancel_event.is_set():
-            Track.objects.filter(
-                job_id=job_id,
-                status__in=[TrackStatus.QUEUED, *ACTIVE_TRACK_STATUSES],
-            ).update(
-                status=TrackStatus.CANCELLED,
-                stage="Stopped",
-                progress=0.0,
-                updated_at=timezone.now(),
-            )
+            _cancel_remaining_tracks(job_id, cancel_event)
             _finalize_job(job_id, cancel_event)
             return
 
         logger.info("Search phase complete: %d/%d tracks have candidates", len(search_results), len(track_ids))
 
         # ============================================================
-        # Phase 2: Parallel download with existing concurrency limit
+        # Phase 2: Parallel DOWNLOAD (network-bound, high concurrency)
         # ============================================================
-        workers = max(1, min(settings.TRACK_CONCURRENCY, len(track_ids)))
+        # Download workers can be higher than convert workers since they're I/O bound
+        download_workers = max(1, min(settings.TRACK_CONCURRENCY * 2, len(track_ids)))
+
+        logger.info("Starting parallel download phase for %d tracks (workers=%d)", len(track_ids), download_workers)
+
+        # Store downloaded raw files for convert phase
+        download_results: dict[str, tuple[Path, dict[str, Any], dict[str, Any]]] = {}
+
         with ThreadPoolExecutor(
-            max_workers=workers, thread_name_prefix=f"pd-track-{str(job_id)[:8]}"
-        ) as pool:
-            futures = {
-                pool.submit(run_track, track_id, cancel_event, search_results.get(track_id)): track_id
-                for track_id in track_ids
-            }
-            for future in as_completed(futures):
-                track_id = futures[future]
+            max_workers=download_workers, thread_name_prefix=f"pd-download-{str(job_id)[:8]}"
+        ) as download_pool:
+            download_futures = {}
+            for track_id in track_ids:
+                if cancel_event.is_set():
+                    break
+                future = download_pool.submit(
+                    _download_track, track_id, cancel_event, search_results.get(track_id)
+                )
+                download_futures[future] = track_id
+
+            for future in as_completed(download_futures):
+                if cancel_event.is_set():
+                    break
+                track_id = download_futures[future]
+                try:
+                    result = future.result()
+                    if result:
+                        download_results[track_id] = result
+                except Exception as exc:  # noqa: BLE001
+                    logger.exception("Download failed for track %s", track_id)
+
+        if cancel_event.is_set():
+            _cancel_remaining_tracks(job_id, cancel_event)
+            _finalize_job(job_id, cancel_event)
+            return
+
+        logger.info("Download phase complete: %d/%d tracks downloaded", len(download_results), len(track_ids))
+
+        # ============================================================
+        # Phase 3: Parallel CONVERT + TAG + MOVE (CPU-bound, low concurrency)
+        # ============================================================
+        convert_workers = max(1, min(settings.TRACK_CONCURRENCY, len(download_results)))
+
+        logger.info("Starting parallel convert phase for %d tracks (workers=%d)", len(download_results), convert_workers)
+
+        with ThreadPoolExecutor(
+            max_workers=convert_workers, thread_name_prefix=f"pd-convert-{str(job_id)[:8]}"
+        ) as convert_pool:
+            convert_futures = {}
+            for track_id, (raw_path, chosen, chosen_info) in download_results.items():
+                if cancel_event.is_set():
+                    break
+                future = convert_pool.submit(
+                    _convert_and_tag_track, track_id, cancel_event, raw_path, chosen, chosen_info
+                )
+                convert_futures[future] = track_id
+
+            for future in as_completed(convert_futures):
+                track_id = convert_futures[future]
                 try:
                     future.result()
-                except Exception:  # noqa: BLE001
-                    logger.exception("Track worker crashed for track %s", track_id)
+                except Exception as exc:  # noqa: BLE001
+                    logger.exception("Convert/tag failed for track %s", track_id)
 
         # Any queued/active track left after cancellation should not stay pending.
         if cancel_event.is_set():
-            Track.objects.filter(
-                job_id=job_id,
-                status__in=[
-                    TrackStatus.QUEUED,
-                    TrackStatus.SEARCHING,
-                    TrackStatus.DOWNLOADING,
-                    TrackStatus.CONVERTING,
-                ],
-            ).update(
-                status=TrackStatus.CANCELLED,
-                stage="Stopped",
-                progress=0.0,
-                updated_at=timezone.now(),
-            )
+            _cancel_remaining_tracks(job_id, cancel_event)
 
         _finalize_job(job_id, cancel_event)
         shutil.rmtree(job.job_dir / "raw", ignore_errors=True)

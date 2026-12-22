@@ -154,9 +154,14 @@ def fetch_cover(job: "Job") -> bytes | None:
     return None
 
 
-def convert_to_mp3(raw_path: Path, output_path: Path, bitrate: str = "320k") -> None:
-    """Transcode any audio container to a clean CBR MP3 using bundled FFmpeg."""
+def convert_to_mp3(raw_path: Path, output_path: Path) -> None:
+    """Transcode any audio container to a clean MP3 using bundled FFmpeg.
+    Uses VBR or CBR based on settings.MP3_BITRATE_MODE.
+    """
+    from django.conf import settings
+
     output_path.parent.mkdir(parents=True, exist_ok=True)
+
     command = [
         get_ffmpeg_exe(),
         "-hide_banner",
@@ -171,14 +176,22 @@ def convert_to_mp3(raw_path: Path, output_path: Path, bitrate: str = "320k") -> 
         "-1",
         "-acodec",
         "libmp3lame",
-        "-b:a",
-        bitrate,
         "-ar",
         "44100",
         "-id3v2_version",
         "3",
-        str(output_path),
     ]
+
+    if settings.MP3_BITRATE_MODE == "vbr":
+        # VBR quality: 0=best (~245k), 2=transparent (~190k), 4=good (~165k), 9=worst (~65k)
+        # VBR is 2-3x faster than CBR at equivalent quality
+        command += ["-q:a", str(settings.MP3_VBR_QUALITY)]
+    else:
+        # CBR mode
+        command += ["-b:a", settings.MP3_BITRATE]
+
+    command.append(str(output_path))
+
     result = subprocess.run(
         command,
         capture_output=True,
