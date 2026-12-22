@@ -164,7 +164,6 @@ def convert_to_mp3(raw_path: Path, output_path: Path, bitrate: str = "320k") -> 
         "error",
         "-nostdin",
         "-y",
-        "-threads", "1",
         "-i",
         str(raw_path),
         "-vn",
