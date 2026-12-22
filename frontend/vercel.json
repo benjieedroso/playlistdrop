@@ -1,18 +1,8 @@
 {
+  "name": "playlist-drop",
   "rewrites": [
-    {
-      "source": "/api/(.*)",
-      "destination": "https://your-backend.wasmer.app/api/$1"
-    }
-  ],
-  "headers": [
-    {
-      "source": "/api/(.*)",
-      "headers": [
-        { "key": "Access-Control-Allow-Credentials", "value": "true" },
-        { "key": "Access-Control-Allow-Origin", "value": "https://your-frontend.vercel.app" }
-      ]
-    }
+    { "source": "/api/(.*)", "destination": "https://playlistdrop-backend.wasmer.app/api/$1" },
+    { "source": "/(.*)", "destination": "/index.html" }
   ],
   "buildCommand": "npm run build",
   "outputDirectory": "dist",
