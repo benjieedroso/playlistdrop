@@ -38,6 +38,8 @@ from downloader.services.matcher import (
     build_search_query,
     parse_search_results,
     rank_candidates,
+    search_youtube_api,
+    search_youtube_hybrid,
 )
 
 logger = logging.getLogger(__name__)
@@ -281,6 +283,30 @@ def search_candidates(
     query = build_search_query(
         {"title": track.title, "artists": track.artists or []}
     )
+
+    # Phase 1: Try YouTube Data API v3 (fast, structured, quota-limited)
+    api_candidates = search_youtube_api(query, settings.YTDLP_SEARCH_RESULTS)
+    if api_candidates:
+        # API doesn't return duration; we'll score without it
+        ranked = rank_candidates(
+            {"title": track.title, "artists": track.artists or [], "duration_ms": track.duration_ms},
+            api_candidates,
+            top_n=3,
+        )
+        if ranked:
+            logger.info(
+                "Matched %r to %r (score %.2f) for track %s [via YouTube API]",
+                f"{track.artist_line} - {track.title}",
+                ranked[0]["title"],
+                ranked[0]["score"],
+                track.id,
+            )
+            return ranked
+
+    # Phase 2: Fall back to yt-dlp search (slower, no quota)
+    if cancel_event.is_set():
+        raise TrackCancelled()
+
     prefix = f"[search {track.position:02d}]"
     options = _base_ytdlp_options(prefix)
     options.update({"skip_download": True, "extract_flat": True})
@@ -312,7 +338,7 @@ def search_candidates(
     if not ranked:
         raise TrackFailed("No playable YouTube match was found for this track.")
     logger.info(
-        "Matched %r to %r (score %.2f) for track %s",
+        "Matched %r to %r (score %.2f) for track %s [via yt-dlp]",
         f"{track.artist_line} - {track.title}",
         ranked[0]["title"],
         ranked[0]["score"],
@@ -451,7 +477,16 @@ def _mark_cancelled(track_id, *, refresh_counts: bool = True) -> None:
         logger.exception("Could not mark track %s as cancelled", track_id)
 
 
-def run_track(track_id, cancel_event: threading.Event) -> None:
+def _search_candidates_safe(track: Track, cancel_event: threading.Event) -> list[dict[str, Any]]:
+    """Wrapper for search_candidates that returns empty list on failure instead of raising."""
+    try:
+        return search_candidates(track, cancel_event)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("Search failed for track %s: %s", track.id, exc)
+        return []
+
+
+def run_track(track_id, cancel_event: threading.Event, pre_candidates: list[dict[str, Any]] | None = None) -> None:
     """Process one track from start to finish. Never raises for track-level errors."""
     close_old_connections()
     tmp_mp3: Path | None = None
@@ -490,7 +525,13 @@ def run_track(track_id, cancel_event: threading.Event) -> None:
             completed_at=None,
         )
 
-        candidates = search_candidates(track, cancel_event)
+        # Use pre-searched candidates if provided, otherwise search now
+        if pre_candidates:
+            candidates = pre_candidates
+            logger.debug("Using pre-searched candidates for track %s", track_id)
+        else:
+            candidates = search_candidates(track, cancel_event)
+
         raw_dir = job.job_dir / "raw" / str(track.id)
         raw_dir.mkdir(parents=True, exist_ok=True)
 
@@ -683,35 +724,98 @@ def process_job(job_id, cancel_event: threading.Event) -> None:
         # Fetch the cover once; worker threads reuse the cached file for ID3 tags.
         fetch_cover(job)
 
-        track_ids = list(
+        # Get all tracks that need processing
+        tracks_qs = Track.objects.filter(
+            job_id=job_id,
+            status__in=[
+                TrackStatus.QUEUED,
+                TrackStatus.SEARCHING,
+                TrackStatus.DOWNLOADING,
+                TrackStatus.CONVERTING,
+            ],
+        ).order_by("position")
+
+        track_list = list(tracks_qs)
+        track_ids = [t.id for t in track_list]
+
+        if not track_ids:
+            _finalize_job(job_id, cancel_event)
+            return
+
+        # ============================================================
+        # Phase 1: Parallel search for ALL tracks (network-bound, can use more workers)
+        # ============================================================
+        search_results: dict[str, list[dict[str, Any]]] = {}
+        search_workers = max(1, min(settings.TRACK_CONCURRENCY * 2, len(track_list)))
+        
+        logger.info("Starting parallel search phase for %d tracks (workers=%d)", len(track_list), search_workers)
+        
+        with ThreadPoolExecutor(
+            max_workers=search_workers, thread_name_prefix=f"pd-search-{str(job_id)[:8]}"
+        ) as search_pool:
+            # Submit search tasks
+            search_futures = {}
+            for track in track_list:
+                if cancel_event.is_set():
+                    break
+                future = search_pool.submit(_search_candidates_safe, track, cancel_event)
+                search_futures[future] = track.id
+            
+            # Collect results
+            for future in as_completed(search_futures):
+                if cancel_event.is_set():
+                    break
+                track_id = search_futures[future]
+                try:
+                    candidates = future.result()
+                    if candidates:
+                        search_results[track_id] = candidates
+                        # Update track with first candidate info for progress display
+                        first = candidates[0]
+                        Track.objects.filter(pk=track_id).update(
+                            youtube_id=first["id"],
+                            youtube_title=first.get("title", "")[:500],
+                            youtube_url=first.get("url", ""),
+                            status=TrackStatus.SEARCHING,
+                            stage="Found match, starting download",
+                            progress=5.0,
+                        )
+                except Exception as exc:  # noqa: BLE001
+                    logger.exception("Search failed for track %s", track_id)
+                    # Will be handled in run_track
+
+        if cancel_event.is_set():
             Track.objects.filter(
                 job_id=job_id,
-                status__in=[
-                    TrackStatus.QUEUED,
-                    TrackStatus.SEARCHING,
-                    TrackStatus.DOWNLOADING,
-                    TrackStatus.CONVERTING,
-                ],
+                status__in=[TrackStatus.QUEUED, *ACTIVE_TRACK_STATUSES],
+            ).update(
+                status=TrackStatus.CANCELLED,
+                stage="Stopped",
+                progress=0.0,
+                updated_at=timezone.now(),
             )
-            .order_by("position")
-            .values_list("id", flat=True)
-        )
+            _finalize_job(job_id, cancel_event)
+            return
 
-        if track_ids:
-            workers = max(1, min(settings.TRACK_CONCURRENCY, len(track_ids)))
-            with ThreadPoolExecutor(
-                max_workers=workers, thread_name_prefix=f"pd-track-{str(job_id)[:8]}"
-            ) as pool:
-                futures = {
-                    pool.submit(run_track, track_id, cancel_event): track_id
-                    for track_id in track_ids
-                }
-                for future in as_completed(futures):
-                    track_id = futures[future]
-                    try:
-                        future.result()
-                    except Exception:  # noqa: BLE001
-                        logger.exception("Track worker crashed for track %s", track_id)
+        logger.info("Search phase complete: %d/%d tracks have candidates", len(search_results), len(track_ids))
+
+        # ============================================================
+        # Phase 2: Parallel download with existing concurrency limit
+        # ============================================================
+        workers = max(1, min(settings.TRACK_CONCURRENCY, len(track_ids)))
+        with ThreadPoolExecutor(
+            max_workers=workers, thread_name_prefix=f"pd-track-{str(job_id)[:8]}"
+        ) as pool:
+            futures = {
+                pool.submit(run_track, track_id, cancel_event, search_results.get(track_id)): track_id
+                for track_id in track_ids
+            }
+            for future in as_completed(futures):
+                track_id = futures[future]
+                try:
+                    future.result()
+                except Exception:  # noqa: BLE001
+                    logger.exception("Track worker crashed for track %s", track_id)
 
         # Any queued/active track left after cancellation should not stay pending.
         if cancel_event.is_set():

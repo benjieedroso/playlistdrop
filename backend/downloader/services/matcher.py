@@ -6,9 +6,15 @@ karaoke version, sped-up edit, or unrelated video with a similar title.
 
 from __future__ import annotations
 
+import logging
 import re
 import unicodedata
 from typing import Any
+
+import requests
+from django.conf import settings
+
+logger = logging.getLogger(__name__)
 
 # Words that add little to matching and mostly appear in YouTube boilerplate
 # ("Official Video", "Lyrics", "Remastered 2011", "feat. X", ...).
@@ -263,3 +269,76 @@ def build_search_query(track: dict[str, Any]) -> str:
     if artist_line:
         return f"{artist_line} - {title} audio"
     return f"{title} audio"
+
+
+# ---------------------------------------------------------------------------
+# Optional YouTube Data API v3 search (faster, structured, quota-limited)
+# ---------------------------------------------------------------------------
+
+YOUTUBE_API_URL = "https://www.googleapis.com/youtube/v3/search"
+
+
+def search_youtube_api(query: str, max_results: int = 4) -> list[dict[str, Any]]:
+    """Search YouTube using Data API v3. Returns empty list if unavailable."""
+    api_key = getattr(settings, "YOUTUBE_API_KEY", "").strip()
+    if not api_key:
+        return []
+
+    try:
+        response = requests.get(
+            YOUTUBE_API_URL,
+            params={
+                "part": "snippet",
+                "q": query,
+                "type": "video",
+                "maxResults": max_results,
+                "videoCategoryId": "10",  # Music category
+                "key": api_key,
+            },
+            timeout=(5, 15),
+        )
+        if response.status_code == 403:
+            logger.warning("YouTube API quota exceeded or key invalid; falling back to yt-dlp")
+            return []
+        response.raise_for_status()
+        data = response.json()
+    except requests.RequestException as exc:
+        logger.warning("YouTube API request failed: %s; falling back to yt-dlp", exc)
+        return []
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("YouTube API unexpected error: %s; falling back to yt-dlp", exc)
+        return []
+
+    candidates: list[dict[str, Any]] = []
+    for item in data.get("items", []):
+        snippet = item.get("snippet", {})
+        video_id = item.get("id", {}).get("videoId")
+        if not video_id:
+            continue
+        candidates.append(
+            {
+                "id": video_id,
+                "title": snippet.get("title", ""),
+                "duration": None,  # API doesn't return duration in search; would need videos.list
+                "channel": snippet.get("channelTitle", ""),
+                "url": f"https://www.youtube.com/watch?v={video_id}",
+                "thumbnail": (snippet.get("thumbnails", {}).get("high") or {}).get("url", ""),
+            }
+        )
+    return candidates
+
+
+def search_youtube_hybrid(query: str, max_results: int = 4) -> list[dict[str, Any]]:
+    """
+    Try YouTube Data API first, fall back to yt-dlp search.
+    Returns candidates compatible with rank_candidates().
+    """
+    # Try API first (fast, structured)
+    api_candidates = search_youtube_api(query, max_results)
+    if api_candidates:
+        logger.debug("YouTube API returned %d candidates", len(api_candidates))
+        return api_candidates
+
+    # Fall back to yt-dlp (slower, but no quota)
+    logger.debug("Falling back to yt-dlp search")
+    return []  # Caller will use yt-dlp
