@@ -75,7 +75,9 @@ class Job(models.Model):
     completed_tracks = models.PositiveIntegerField(default=0)
     failed_tracks = models.PositiveIntegerField(default=0)
     total_duration_ms = models.PositiveBigIntegerField(default=0)
-    mp3_bitrate = models.CharField(max_length=10, default="320k")
+    mp3_bitrate_mode = models.CharField(max_length=10, default="vbr")
+    mp3_vbr_quality = models.PositiveSmallIntegerField(default=2)
+    mp3_cbr_bitrate = models.CharField(max_length=10, default="320k")
 
     created_at = models.DateTimeField(auto_now_add=True, db_index=True)
     started_at = models.DateTimeField(null=True, blank=True)

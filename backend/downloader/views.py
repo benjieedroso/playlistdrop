@@ -155,7 +155,9 @@ class HealthView(APIView):
                 "spotify_web_api": bool(
                     settings.SPOTIFY_CLIENT_ID and settings.SPOTIFY_CLIENT_SECRET
                 ),
-                "mp3_bitrate": settings.MP3_BITRATE,
+                "mp3_bitrate_mode": settings.MP3_BITRATE_MODE,
+                "mp3_vbr_quality": settings.MP3_VBR_QUALITY,
+                "mp3_cbr_bitrate": settings.MP3_BITRATE,
                 "max_playlist_tracks": settings.MAX_PLAYLIST_TRACKS,
             }
         )
@@ -218,7 +220,9 @@ class JobListCreateView(APIView):
                 run_id=runner.run_id,
                 total_tracks=len(tracks_data),
                 total_duration_ms=int(playlist.get("total_duration_ms") or 0),
-                mp3_bitrate=settings.MP3_BITRATE,
+                mp3_bitrate_mode=settings.MP3_BITRATE_MODE,
+                mp3_vbr_quality=settings.MP3_VBR_QUALITY,
+                mp3_cbr_bitrate=settings.MP3_BITRATE,
             )
             Track.objects.bulk_create(
                 [
