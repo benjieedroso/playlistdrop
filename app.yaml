@@ -9,6 +9,7 @@ build:
 
 deploy:
   replicas: 1
+  regions: [fr-roub1]
 
 env:
   DJANGO_DEBUG: "false"
