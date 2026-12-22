@@ -1,4 +1,18 @@
-kind: wasmer.io/App.v0
 name: playlistdrop-backend
 owner: benjieedroso
-package: .
+package: ./wasmer.toml
+
+build:
+  provider: docker
+  dockerfile: Dockerfile
+  context: .
+
+deploy:
+  replicas: 1
+
+env:
+  DJANGO_DEBUG: "false"
+  PLAYLISTDROP_DATA_DIR: "/data"
+  YTDLP_JS_RUNTIME: "node"
+kind: wasmer.io/App.v0
+app_id: da_R8EIJtNUgv5q
