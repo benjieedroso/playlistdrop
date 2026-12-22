@@ -1,0 +1,8 @@
+Django>=6.0,<7.0
+djangorestframework>=3.16,<4.0
+django-cors-headers>=4.4,<5.0
+yt-dlp>=2025.1.1
+mutagen>=1.47
+requests>=2.32
+zipstream-ng>=1.8
+python-dotenv>=1.0

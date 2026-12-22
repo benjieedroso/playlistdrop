@@ -1,0 +1,26 @@
+[Unit]
+Description=PlaylistDrop
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=playlistdrop
+Group=playlistdrop
+WorkingDirectory=/opt/playlistdrop/backend
+EnvironmentFile=/opt/playlistdrop/.env
+Environment=DJANGO_DEBUG=false
+Environment=PLAYLISTDROP_DATA_DIR=/var/lib/playlistdrop
+ExecStart=/opt/playlistdrop/.venv/bin/gunicorn config.wsgi:application -c /opt/playlistdrop/deploy/gunicorn.conf.py
+Restart=always
+RestartSec=3
+KillSignal=SIGTERM
+TimeoutStopSec=60
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=/var/lib/playlistdrop
+
+[Install]
+WantedBy=multi-user.target

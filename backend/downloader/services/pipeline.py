@@ -1,0 +1,724 @@
+"""Background download pipeline: YouTube search -> audio -> MP3 -> ID3 tags."""
+
+from __future__ import annotations
+
+import logging
+import re
+import shutil
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
+from datetime import datetime
+from pathlib import Path
+from typing import Any
+
+import yt_dlp
+from django.conf import settings
+from django.db import close_old_connections, connection, transaction
+from django.db.models import Count, Q
+from django.utils import timezone
+from yt_dlp.utils import DownloadCancelled
+
+from downloader.models import (
+    ACTIVE_TRACK_STATUSES,
+    Job,
+    JobStatus,
+    Track,
+    TrackStatus,
+)
+from downloader.services.files import (
+    build_track_filename,
+    convert_to_mp3,
+    fetch_cover,
+    get_ffmpeg_exe,
+    move_into_place,
+    tag_mp3,
+)
+from downloader.services.matcher import (
+    build_search_query,
+    parse_search_results,
+    rank_candidates,
+)
+
+logger = logging.getLogger(__name__)
+
+_ANSI_RE = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+
+
+class TrackCancelled(Exception):
+    """The user cancelled the job while this track was in flight."""
+
+
+class TrackFailed(Exception):
+    """A track could not be matched, downloaded, or converted."""
+
+
+class _YtDlpLogger:
+    """Route yt-dlp output into our logger instead of stdout."""
+
+    def __init__(self, prefix: str) -> None:
+        self.prefix = prefix
+
+    def debug(self, msg: str) -> None:
+        if msg:
+            logger.debug("%s %s", self.prefix, msg)
+
+    def warning(self, msg: str) -> None:
+        if msg:
+            logger.debug("%s yt-dlp warning: %s", self.prefix, msg)
+
+    def error(self, msg: str) -> None:
+        if msg:
+            logger.info("%s yt-dlp error: %s", self.prefix, msg)
+
+
+def _ytdlp_runtime_options() -> dict[str, Any]:
+    """Pick an installed JavaScript runtime for yt-dlp's YouTube challenges."""
+    options: dict[str, Any] = {}
+    configured = (settings.YTDLP_JS_RUNTIME or "auto").lower()
+    if configured != "auto":
+        options["js_runtimes"] = {configured: {}}
+    else:
+        # Ordered by yt-dlp's own preference.
+        for runtime, binary in (
+            ("deno", "deno"),
+            ("node", "node"),
+            ("quickjs", "qjs"),
+            ("bun", "bun"),
+        ):
+            if shutil.which(binary):
+                options["js_runtimes"] = {runtime: {}}
+                break
+    if settings.YTDLP_REMOTE_COMPONENTS:
+        options["remote_components"] = list(settings.YTDLP_REMOTE_COMPONENTS)
+    return options
+
+
+def _base_ytdlp_options(prefix: str) -> dict[str, Any]:
+    cache_dir = Path(settings.DATA_DIR) / "cache" / "yt-dlp"
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    options: dict[str, Any] = {
+        "quiet": True,
+        "no_warnings": True,
+        "noprogress": True,
+        "noplaylist": True,
+        "logger": _YtDlpLogger(prefix),
+        "socket_timeout": 25,
+        "retries": 3,
+        "fragment_retries": 3,
+        "extractor_retries": 2,
+        "ffmpeg_location": get_ffmpeg_exe(),
+        "cachedir": str(cache_dir),
+    }
+    options.update(_ytdlp_runtime_options())
+    return options
+
+
+def _friendly_error(exc: BaseException | str | None) -> str:
+    if exc is None:
+        return "The download failed for an unknown reason."
+    raw = _ANSI_RE.sub("", str(exc)).strip()
+    raw = re.sub(r"^ERROR:\s*", "", raw)
+    lowered = raw.lower()
+
+    if any(marker in lowered for marker in ("cancelled", "canceled")):
+        return "The download was stopped."
+    if "sign in to confirm" in lowered or "not a bot" in lowered:
+        return "YouTube asked for verification. Wait a moment, then retry this track."
+    if "requested format is not available" in lowered:
+        return "No downloadable audio format was available for the matching video."
+    if any(
+        marker in lowered
+        for marker in (
+            "video unavailable",
+            "private video",
+            "not available in your country",
+            "has been removed",
+            "this video is unavailable",
+            "account associated with this video has been terminated",
+        )
+    ):
+        return "The matching YouTube video is unavailable."
+    if "http error 403" in lowered or "forbidden" in lowered:
+        return "YouTube refused the download (HTTP 403). Retry in a moment."
+    if "timed out" in lowered or "timeout" in lowered:
+        return "The connection to YouTube timed out. Retry this track."
+    if "ffmpeg" in lowered:
+        return raw.splitlines()[0][:240]
+    if "no playable youtube match" in lowered:
+        return "No playable YouTube match was found for this track."
+    if "youtube search failed" in lowered:
+        first_line = raw.splitlines()[0][:200]
+        return first_line
+
+    first_line = raw.splitlines()[0] if raw else "The download failed for an unknown reason."
+    return first_line[:240]
+
+
+def _update_track(track_id, **fields: Any) -> None:
+    fields["updated_at"] = timezone.now()
+    Track.objects.filter(pk=track_id).update(**fields)
+
+
+def _refresh_job_counts(job_id) -> tuple[int, int]:
+    counts = Track.objects.filter(job_id=job_id).aggregate(
+        completed=Count("id", filter=Q(status=TrackStatus.COMPLETED)),
+        failed=Count("id", filter=Q(status=TrackStatus.FAILED)),
+    )
+    completed = int(counts["completed"] or 0)
+    failed = int(counts["failed"] or 0)
+    Job.objects.filter(pk=job_id).update(
+        completed_tracks=completed,
+        failed_tracks=failed,
+        updated_at=timezone.now(),
+    )
+    return completed, failed
+
+
+def _finalize_job(job_id, cancel_event: threading.Event) -> None:
+    now = timezone.now()
+    completed, failed = _refresh_job_counts(job_id)
+    job_row = (
+        Job.objects.filter(pk=job_id)
+        .values("total_tracks", "cancel_requested")
+        .first()
+    )
+    if job_row is None:
+        return
+
+    total = int(job_row["total_tracks"] or 0)
+    cancel_requested = bool(cancel_event.is_set() or job_row["cancel_requested"])
+
+    if total > 0 and completed >= total:
+        status = JobStatus.COMPLETED
+        error = ""
+    elif cancel_requested:
+        status = JobStatus.CANCELLED
+        error = ""
+    elif completed > 0:
+        status = JobStatus.PARTIAL
+        unfinished = max(total - completed, failed)
+        error = (
+            f"{unfinished} of {total} tracks didn't finish. "
+            "Retry the unfinished tracks to try again."
+        )
+    elif total == 0:
+        status = JobStatus.COMPLETED
+        error = ""
+    else:
+        status = JobStatus.FAILED
+        error = "None of the tracks could be downloaded. Check the errors and retry."
+
+    Job.objects.filter(pk=job_id).update(
+        status=status,
+        completed_tracks=completed,
+        failed_tracks=failed,
+        error=error,
+        finished_at=now,
+        updated_at=now,
+    )
+
+
+def mark_job_crashed(job_id, error_message: str) -> None:
+    """Mark any unfinished tracks as failed after an unexpected worker crash."""
+    now = timezone.now()
+    with transaction.atomic():
+        Job.objects.filter(pk=job_id).update(
+            status=JobStatus.PROCESSING, updated_at=now
+        )
+        Track.objects.filter(
+            job_id=job_id,
+            status__in=[
+                TrackStatus.QUEUED,
+                TrackStatus.SEARCHING,
+                TrackStatus.DOWNLOADING,
+                TrackStatus.CONVERTING,
+            ],
+        ).update(
+            status=TrackStatus.FAILED,
+            stage="Interrupted",
+            error=error_message[:500],
+            updated_at=now,
+        )
+        completed, failed = _refresh_job_counts(job_id)
+        job_row = (
+            Job.objects.filter(pk=job_id)
+            .values("total_tracks", "cancel_requested")
+            .first()
+        )
+        if job_row is None:
+            return
+        total = int(job_row["total_tracks"] or 0)
+        if total > 0 and completed >= total:
+            status = JobStatus.COMPLETED
+            error = ""
+        elif job_row["cancel_requested"]:
+            status = JobStatus.CANCELLED
+            error = ""
+        elif completed > 0:
+            status = JobStatus.PARTIAL
+            error = "The job stopped unexpectedly. Retry the failed tracks to continue."
+        else:
+            status = JobStatus.FAILED
+            error = error_message[:500] or "The job stopped unexpectedly."
+
+        Job.objects.filter(pk=job_id).update(
+            status=status,
+            completed_tracks=completed,
+            failed_tracks=failed,
+            error=error,
+            finished_at=now,
+            updated_at=now,
+        )
+
+
+def search_candidates(
+    track: Track, cancel_event: threading.Event
+) -> list[dict[str, Any]]:
+    if cancel_event.is_set():
+        raise TrackCancelled()
+
+    query = build_search_query(
+        {"title": track.title, "artists": track.artists or []}
+    )
+    prefix = f"[search {track.position:02d}]"
+    options = _base_ytdlp_options(prefix)
+    options.update({"skip_download": True, "extract_flat": True})
+
+    try:
+        with yt_dlp.YoutubeDL(options) as ydl:
+            info = ydl.extract_info(
+                f"ytsearch{settings.YTDLP_SEARCH_RESULTS}:{query}", download=False
+            )
+    except DownloadCancelled as exc:
+        raise TrackCancelled() from exc
+    except Exception as exc:  # noqa: BLE001 - yt-dlp raises many error types
+        if cancel_event.is_set():
+            raise TrackCancelled() from exc
+        raise TrackFailed(f"YouTube search failed: {_friendly_error(exc)}") from exc
+
+    if cancel_event.is_set():
+        raise TrackCancelled()
+
+    candidates = parse_search_results(info)
+    if not candidates:
+        raise TrackFailed("No playable YouTube match was found for this track.")
+
+    ranked = rank_candidates(
+        {"title": track.title, "artists": track.artists or [], "duration_ms": track.duration_ms},
+        candidates,
+        top_n=3,
+    )
+    if not ranked:
+        raise TrackFailed("No playable YouTube match was found for this track.")
+    logger.info(
+        "Matched %r to %r (score %.2f) for track %s",
+        f"{track.artist_line} - {track.title}",
+        ranked[0]["title"],
+        ranked[0]["score"],
+        track.id,
+    )
+    return ranked
+
+
+def _download_candidate(
+    candidate: dict[str, Any],
+    track_id,
+    raw_dir: Path,
+    cancel_event: threading.Event,
+) -> tuple[Path, dict[str, Any]]:
+    """Download the best audio stream for one candidate; returns (path, info)."""
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    prefix = f"[download {candidate['id']}]"
+    options = _base_ytdlp_options(prefix)
+    options.update(
+        {
+            "format": "bestaudio[ext=m4a]/bestaudio/best",
+            "outtmpl": str(raw_dir / "audio.%(ext)s"),
+            "overwrites": True,
+            "continuedl": False,
+            "concurrent_fragment_downloads": 2,
+        }
+    )
+
+    last_progress_write = {"time": 0.0}
+    started = {"value": False}
+
+    def progress_hook(status: dict[str, Any]) -> None:
+        if cancel_event.is_set():
+            raise DownloadCancelled()
+
+        state = status.get("status")
+        now = time.monotonic()
+
+        if state == "downloading":
+            total = status.get("total_bytes") or status.get("total_bytes_estimate") or 0
+            downloaded = status.get("downloaded_bytes") or 0
+            try:
+                ratio = min(max(float(downloaded) / float(total), 0.0), 1.0) if total else 0.0
+            except (TypeError, ValueError, ZeroDivisionError):
+                ratio = 0.0
+
+            if not started["value"]:
+                started["value"] = True
+                _progress_update(
+                    track_id,
+                    status=TrackStatus.DOWNLOADING,
+                    progress=round(8 + ratio * 78, 1),
+                    stage=f"Downloading audio · {int(ratio * 100)}%",
+                )
+                last_progress_write["time"] = now
+            elif now - last_progress_write["time"] >= 0.6:
+                last_progress_write["time"] = now
+                _progress_update(
+                    track_id,
+                    progress=round(8 + ratio * 78, 1),
+                    stage=f"Downloading audio · {int(ratio * 100)}%",
+                )
+        elif state == "finished":
+            _progress_update(
+                track_id,
+                progress=88.0,
+                stage="Downloaded · preparing MP3",
+            )
+
+    options["progress_hooks"] = [progress_hook]
+
+    try:
+        with yt_dlp.YoutubeDL(options) as ydl:
+            info = ydl.extract_info(candidate["url"], download=True)
+    except DownloadCancelled as exc:
+        raise TrackCancelled() from exc
+    except Exception as exc:  # noqa: BLE001
+        if cancel_event.is_set():
+            raise TrackCancelled() from exc
+        raise TrackFailed(_friendly_error(exc)) from exc
+
+    if cancel_event.is_set():
+        raise TrackCancelled()
+
+    raw_path: Path | None = None
+    requested = info.get("requested_downloads") if isinstance(info, dict) else None
+    if requested and isinstance(requested, list):
+        candidate_path = requested[0].get("filepath") if isinstance(requested[0], dict) else None
+        if candidate_path:
+            raw_path = Path(candidate_path)
+    if raw_path is None and isinstance(info, dict) and info.get("filepath"):
+        raw_path = Path(info["filepath"])
+    if raw_path is None or not raw_path.is_file():
+        matches = sorted(raw_dir.glob("audio.*"))
+        raw_path = matches[0] if matches else None
+    if raw_path is None or not raw_path.is_file():
+        raise TrackFailed("YouTube returned no audio file for the matching video.")
+
+    return raw_path, info if isinstance(info, dict) else {}
+
+
+def _progress_update(track_id, **fields: Any) -> None:
+    """Best-effort progress writes: a transient DB lock must not kill a download."""
+    try:
+        _update_track(track_id, **fields)
+    except Exception:  # noqa: BLE001
+        logger.exception("Could not persist progress for track %s", track_id)
+
+
+def _mark_cancelled(track_id, *, refresh_counts: bool = True) -> None:
+    try:
+        _update_track(
+            track_id,
+            status=TrackStatus.CANCELLED,
+            stage="Stopped",
+            progress=0.0,
+            error="",
+        )
+    except Exception:  # noqa: BLE001
+        logger.exception("Could not mark track %s as cancelled", track_id)
+
+
+def run_track(track_id, cancel_event: threading.Event) -> None:
+    """Process one track from start to finish. Never raises for track-level errors."""
+    close_old_connections()
+    tmp_mp3: Path | None = None
+    raw_dir: Path | None = None
+    job_id = None
+
+    try:
+        try:
+            track = Track.objects.select_related("job").get(pk=track_id)
+        except Track.DoesNotExist:
+            return
+        job = track.job
+        job_id = job.id
+
+        if cancel_event.is_set():
+            _mark_cancelled(track.id)
+            return
+
+        job.tracks_dir.mkdir(parents=True, exist_ok=True)
+        job.job_dir.mkdir(parents=True, exist_ok=True)
+        now = timezone.now()
+
+        _update_track(
+            track.id,
+            status=TrackStatus.SEARCHING,
+            stage="Finding the best match",
+            progress=2.0,
+            error="",
+            youtube_id="",
+            youtube_title="",
+            youtube_url="",
+            filename="",
+            file_size=0,
+            attempts=track.attempts + 1,
+            started_at=now,
+            completed_at=None,
+        )
+
+        candidates = search_candidates(track, cancel_event)
+        raw_dir = job.job_dir / "raw" / str(track.id)
+        raw_dir.mkdir(parents=True, exist_ok=True)
+
+        chosen: dict[str, Any] | None = None
+        chosen_info: dict[str, Any] | None = None
+        raw_path: Path | None = None
+        last_error: BaseException | None = None
+
+        for candidate in candidates:
+            if cancel_event.is_set():
+                raise TrackCancelled()
+            attempt_dir = raw_dir / candidate["id"]
+            try:
+                raw_path, info = _download_candidate(
+                    candidate, track.id, attempt_dir, cancel_event
+                )
+                chosen = candidate
+                chosen_info = info
+                break
+            except TrackCancelled:
+                raise
+            except Exception as exc:  # noqa: BLE001
+                last_error = exc
+                logger.info(
+                    "Candidate %s failed for track %s: %s",
+                    candidate["id"],
+                    track.id,
+                    exc,
+                )
+                shutil.rmtree(attempt_dir, ignore_errors=True)
+                continue
+
+        if chosen is None or raw_path is None:
+            raise TrackFailed(_friendly_error(last_error))
+
+        if cancel_event.is_set():
+            raise TrackCancelled()
+
+        youtube_title = " ".join(
+            str(chosen_info.get("title") or chosen.get("title") or "").split()
+        )
+        _update_track(
+            track.id,
+            status=TrackStatus.CONVERTING,
+            stage="Converting to MP3",
+            progress=91.0,
+            youtube_id=chosen["id"],
+            youtube_title=youtube_title[:500],
+            youtube_url=chosen["url"],
+        )
+
+        filename = build_track_filename(track.position, track.artists or [], track.title)
+        tmp_mp3 = job.tracks_dir / f".{track.id}.tmp.mp3"
+        convert_to_mp3(raw_path, tmp_mp3, bitrate=job.mp3_bitrate or settings.MP3_BITRATE)
+
+        if cancel_event.is_set():
+            raise TrackCancelled()
+
+        cover_bytes: bytes | None = None
+        try:
+            if job.cover_path.is_file():
+                cover_bytes = job.cover_path.read_bytes()
+        except OSError:
+            cover_bytes = None
+
+        album_name = track.album or job.playlist_name or "PlaylistDrop"
+        try:
+            tag_mp3(
+                tmp_mp3,
+                title=track.title,
+                artists=track.artists or [],
+                album=album_name,
+                track_number=track.position,
+                total_tracks=max(job.total_tracks, track.position),
+                cover_bytes=cover_bytes,
+            )
+        except Exception:  # noqa: BLE001 - tagging must never lose a converted MP3
+            logger.exception("ID3 tagging failed for track %s; retrying without cover", track.id)
+            try:
+                cover_bytes = None
+                tag_mp3(
+                    tmp_mp3,
+                    title=track.title,
+                    artists=track.artists or [],
+                    album=album_name,
+                    track_number=track.position,
+                    total_tracks=max(job.total_tracks, track.position),
+                    cover_bytes=None,
+                )
+            except Exception:  # noqa: BLE001
+                logger.exception("ID3 tagging failed completely for track %s", track.id)
+
+        _progress_update(track.id, stage="Finishing MP3", progress=97.0)
+
+        destination = job.tracks_dir / filename
+        move_into_place(tmp_mp3, destination)
+        tmp_mp3 = None
+        file_size = destination.stat().st_size
+        completed_at = timezone.now()
+        _update_track(
+            track.id,
+            status=TrackStatus.COMPLETED,
+            stage="Ready",
+            progress=100.0,
+            error="",
+            filename=filename,
+            file_size=file_size,
+            completed_at=completed_at,
+        )
+        logger.info(
+            "Track %s completed: %s (%s bytes)", track.id, filename, file_size
+        )
+
+    except TrackCancelled:
+        if tmp_mp3 is not None:
+            tmp_mp3.unlink(missing_ok=True)
+        if track_id is not None:
+            _mark_cancelled(track_id)
+    except TrackFailed as exc:
+        if tmp_mp3 is not None:
+            tmp_mp3.unlink(missing_ok=True)
+        _update_track(
+            track_id,
+            status=TrackStatus.FAILED,
+            stage="Failed",
+            progress=0.0,
+            error=str(exc)[:500],
+        )
+        logger.info("Track %s failed: %s", track_id, exc)
+    except Exception as exc:  # noqa: BLE001
+        if tmp_mp3 is not None:
+            tmp_mp3.unlink(missing_ok=True)
+        logger.exception("Unexpected error while processing track %s", track_id)
+        try:
+            _update_track(
+                track_id,
+                status=TrackStatus.FAILED,
+                stage="Failed",
+                progress=0.0,
+                error=_friendly_error(exc),
+            )
+        except Exception:  # noqa: BLE001
+            logger.exception("Could not record failure for track %s", track_id)
+    finally:
+        if tmp_mp3 is not None:
+            tmp_mp3.unlink(missing_ok=True)
+        if raw_dir is not None:
+            shutil.rmtree(raw_dir, ignore_errors=True)
+        if job_id is not None:
+            try:
+                _refresh_job_counts(job_id)
+            except Exception:  # noqa: BLE001
+                logger.exception("Could not refresh counts for job %s", job_id)
+        close_old_connections()
+
+
+def process_job(job_id, cancel_event: threading.Event) -> None:
+    """Run every unfinished track of a job, then compute the final job status."""
+    close_old_connections()
+    try:
+        job = Job.objects.filter(pk=job_id).first()
+        if job is None:
+            return
+
+        now = timezone.now()
+        job.job_dir.mkdir(parents=True, exist_ok=True)
+        job.tracks_dir.mkdir(parents=True, exist_ok=True)
+
+        Job.objects.filter(pk=job_id).update(
+            status=JobStatus.PROCESSING,
+            started_at=now,
+            finished_at=None,
+            error="",
+            updated_at=now,
+        )
+
+        if cancel_event.is_set():
+            Track.objects.filter(
+                job_id=job_id,
+                status__in=[TrackStatus.QUEUED, *ACTIVE_TRACK_STATUSES],
+            ).update(
+                status=TrackStatus.CANCELLED,
+                stage="Stopped",
+                progress=0.0,
+                updated_at=timezone.now(),
+            )
+            _finalize_job(job_id, cancel_event)
+            return
+
+        # Fetch the cover once; worker threads reuse the cached file for ID3 tags.
+        fetch_cover(job)
+
+        track_ids = list(
+            Track.objects.filter(
+                job_id=job_id,
+                status__in=[
+                    TrackStatus.QUEUED,
+                    TrackStatus.SEARCHING,
+                    TrackStatus.DOWNLOADING,
+                    TrackStatus.CONVERTING,
+                ],
+            )
+            .order_by("position")
+            .values_list("id", flat=True)
+        )
+
+        if track_ids:
+            workers = max(1, min(settings.TRACK_CONCURRENCY, len(track_ids)))
+            with ThreadPoolExecutor(
+                max_workers=workers, thread_name_prefix=f"pd-track-{str(job_id)[:8]}"
+            ) as pool:
+                futures = {
+                    pool.submit(run_track, track_id, cancel_event): track_id
+                    for track_id in track_ids
+                }
+                for future in as_completed(futures):
+                    track_id = futures[future]
+                    try:
+                        future.result()
+                    except Exception:  # noqa: BLE001
+                        logger.exception("Track worker crashed for track %s", track_id)
+
+        # Any queued/active track left after cancellation should not stay pending.
+        if cancel_event.is_set():
+            Track.objects.filter(
+                job_id=job_id,
+                status__in=[
+                    TrackStatus.QUEUED,
+                    TrackStatus.SEARCHING,
+                    TrackStatus.DOWNLOADING,
+                    TrackStatus.CONVERTING,
+                ],
+            ).update(
+                status=TrackStatus.CANCELLED,
+                stage="Stopped",
+                progress=0.0,
+                updated_at=timezone.now(),
+            )
+
+        _finalize_job(job_id, cancel_event)
+        shutil.rmtree(job.job_dir / "raw", ignore_errors=True)
+    finally:
+        close_old_connections()
+        try:
+            connection.close()
+        except Exception:  # noqa: BLE001
+            pass

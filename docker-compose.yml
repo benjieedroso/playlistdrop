@@ -1,0 +1,31 @@
+services:
+  playlistdrop:
+    build: .
+    image: playlistdrop:latest
+    restart: unless-stopped
+    env_file:
+      - .env
+    environment:
+      DJANGO_DEBUG: "false"
+      PLAYLISTDROP_DATA_DIR: /data
+      PORT: "8000"
+    # Bound to localhost on purpose: put Caddy/Nginx in front for HTTPS.
+    # For a quick LAN test change this to "8000:8000".
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - playlistdrop-data:/data
+    stop_grace_period: 60s
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/api/health/', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
+
+volumes:
+  playlistdrop-data:

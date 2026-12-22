@@ -1,0 +1,24 @@
+# Copy to /etc/caddy/Caddyfile, replace the domain, then:
+#   sudo systemctl reload caddy
+#
+# Caddy obtains and renews HTTPS certificates automatically. It proxies to the
+# app on localhost; keep docker-compose.yml bound to 127.0.0.1:8000.
+#
+# Choose ONE auth layer:
+#   - App-level: set PLAYLISTDROP_USERNAME/PASSWORD in .env (simplest).
+#   - Caddy-level: uncomment basic_auth below and hash a password with
+#     `caddy hash-password --plaintext 'your-password'`.
+# Enabling both means two browser prompts.
+
+playlistdrop.example.com {
+	encode zstd gzip
+
+	# basic_auth {
+	# 	benji $2a$14$replace-with-a-real-hash
+	# }
+
+	reverse_proxy 127.0.0.1:8000 {
+		# Stream ZIP downloads without buffering them to disk.
+		flush_interval -1
+	}
+}

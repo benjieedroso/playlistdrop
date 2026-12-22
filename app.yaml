@@ -1,0 +1,4 @@
+kind: wasmer.io/App.v0
+name: playlistdrop-backend
+owner: benjieedroso
+package: .
