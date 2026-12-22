@@ -163,8 +163,8 @@ MAX_PLAYLIST_TRACKS = env_int("MAX_PLAYLIST_TRACKS", 200)
 # How many jobs / tracks are downloaded in parallel. Keep these modest so
 # YouTube does not rate-limit the app. Total simultaneous downloads is roughly
 # MAX_ACTIVE_JOBS * TRACK_CONCURRENCY.
-MAX_ACTIVE_JOBS = env_int("MAX_ACTIVE_JOBS", 2)
-TRACK_CONCURRENCY = env_int("TRACK_CONCURRENCY", 2, minimum=1)
+MAX_ACTIVE_JOBS = env_int("MAX_ACTIVE_JOBS", 1)
+TRACK_CONCURRENCY = env_int("TRACK_CONCURRENCY", 4, minimum=1)
 
 # MP3 encoding quality. One of 128k, 160k, 192k, 256k, 320k.
 _MP3_BITRATE = os.getenv("MP3_BITRATE", "320k").strip().lower()
@@ -186,7 +186,7 @@ YTDLP_JS_RUNTIME = os.getenv("YTDLP_JS_RUNTIME", "auto").strip().lower()
 YTDLP_REMOTE_COMPONENTS = env_list("YTDLP_REMOTE_COMPONENTS", ["ejs:github"])
 
 # How many search results are considered for each track.
-YTDLP_SEARCH_RESULTS = env_int("YTDLP_SEARCH_RESULTS", 6, minimum=1)
+YTDLP_SEARCH_RESULTS = env_int("YTDLP_SEARCH_RESULTS", 4, minimum=1)
 
 # Keep test runs out of the real rotating log file.
 TESTING = sys.argv[1:2] == ["test"]

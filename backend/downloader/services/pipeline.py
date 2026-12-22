@@ -104,11 +104,13 @@ def _base_ytdlp_options(prefix: str) -> dict[str, Any]:
         "noplaylist": True,
         "logger": _YtDlpLogger(prefix),
         "socket_timeout": 25,
-        "retries": 3,
-        "fragment_retries": 3,
-        "extractor_retries": 2,
+        "retries": 2,
+        "fragment_retries": 2,
+        "extractor_retries": 1,
         "ffmpeg_location": get_ffmpeg_exe(),
         "cachedir": str(cache_dir),
+        "buffersize": 1024 * 1024,
+        "http_chunk_size": "1M",
     }
     options.update(_ytdlp_runtime_options())
     return options
@@ -337,7 +339,7 @@ def _download_candidate(
             "outtmpl": str(raw_dir / "audio.%(ext)s"),
             "overwrites": True,
             "continuedl": False,
-            "concurrent_fragment_downloads": 2,
+            "concurrent_fragment_downloads": 1,
         }
     )
 
@@ -529,6 +531,13 @@ def run_track(track_id, cancel_event: threading.Event) -> None:
         filename = build_track_filename(track.position, track.artists or [], track.title)
         tmp_mp3 = job.tracks_dir / f".{track.id}.tmp.mp3"
         convert_to_mp3(raw_path, tmp_mp3, bitrate=job.mp3_bitrate or settings.MP3_BITRATE)
+
+        # Delete raw audio file immediately to free memory/disk
+        try:
+            raw_path.unlink(missing_ok=True)
+            shutil.rmtree(attempt_dir, ignore_errors=True)
+        except OSError:
+            pass
 
         if cancel_event.is_set():
             raise TrackCancelled()
