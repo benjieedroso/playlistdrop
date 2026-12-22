@@ -331,25 +331,28 @@ def _download_candidate(
     raw_dir.mkdir(parents=True, exist_ok=True)
     prefix = f"[download {candidate['id']}]"
     options = _base_ytdlp_options(prefix)
+    # Use fixed output name so aria2c knows where to write
+    outtmpl = str(raw_dir / "audio")
     options.update(
         {
             # Prefer m4a/webm (no re-encode needed), fallback to best audio
             "format": "bestaudio[ext=m4a]/bestaudio[ext=webm]/bestaudio",
-            "outtmpl": str(raw_dir / "audio.%(ext)s"),
+            "outtmpl": outtmpl,
             "overwrites": True,
             "continuedl": False,
             "concurrent_fragment_downloads": 1,
             # Use aria2c for multi-connection downloads (2-3x faster)
             "external_downloader": "aria2c",
             "external_downloader_args": [
-                "-x", "16",          # 16 connections per file
-                "-s", "16",          # 16 segments
-                "-k", "1M",          # 1MB min split size
+                "-x", "16",           # 16 connections per file
+                "-s", "16",           # 16 segments
+                "-k", "1M",           # 1MB min split size
                 "--min-split-size=1M",
                 "--max-connection-per-server=16",
                 "--split=16",
                 "--console-log-level=error",
                 "--summary-interval=0",
+                "-o", outtmpl,        # Explicit output path for aria2c
             ],
         }
     )
