@@ -1,5 +1,7 @@
 import { Link, useLocation } from "react-router-dom";
 import { Plus } from "lucide-react";
+import { useAccount } from "../AccountContext";
+import { planLabel } from "../api";
 import { cx } from "../utils";
 
 export function Brand({ compact = false }: { compact?: boolean }) {
@@ -21,6 +23,7 @@ export function Brand({ compact = false }: { compact?: boolean }) {
 
 export function SiteHeader() {
   const location = useLocation();
+  const { account } = useAccount();
   const onHome = location.pathname === "/";
 
   return (
@@ -30,6 +33,20 @@ export function SiteHeader() {
         <nav className="site-nav" aria-label="Primary">
           <Link to="/#how-it-works">How it works</Link>
           <Link to="/#library">Library</Link>
+          <Link to="/pricing">Plans</Link>
+          <Link to="/account" className="nav-account-link">
+            Account
+            {account && (
+              <span
+                className={cx(
+                  "header-plan-badge",
+                  account.is_pro && "header-plan-badge-pro",
+                )}
+              >
+                {planLabel(account.plan_code)}
+              </span>
+            )}
+          </Link>
         </nav>
         <div className="header-right">
           <span className="header-spec">

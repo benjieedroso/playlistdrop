@@ -23,6 +23,7 @@ from downloader.models import (
     TrackStatus,
 )
 from downloader.services.pipeline import mark_job_crashed, process_job
+from downloader.services.retention import cleanup_retained_jobs
 
 logger = logging.getLogger(__name__)
 
@@ -44,6 +45,31 @@ class JobRunner:
         )
         self._events: dict[str, threading.Event] = {}
         self._lock = threading.Lock()
+        self._cleanup_stop = threading.Event()
+        self._cleanup_thread: threading.Thread | None = None
+
+    def start_retention_cleanup(self) -> None:
+        """Start one lightweight cleanup loop for the process-wide runner."""
+        if self._cleanup_thread is not None or settings.TESTING:
+            return
+        self._cleanup_thread = threading.Thread(
+            target=self._retention_cleanup_loop,
+            name="playlistdrop-retention",
+            daemon=True,
+        )
+        self._cleanup_thread.start()
+
+    def _retention_cleanup_loop(self) -> None:
+        interval = max(5, int(settings.JOB_CLEANUP_INTERVAL_SECONDS))
+        while not self._cleanup_stop.is_set():
+            close_old_connections()
+            try:
+                cleanup_retained_jobs()
+            except Exception:  # noqa: BLE001
+                logger.exception("Automatic drop cleanup failed")
+            finally:
+                close_old_connections()
+            self._cleanup_stop.wait(interval)
 
     # -- submission / cancellation ------------------------------------------------
 
@@ -216,4 +242,5 @@ def get_runner() -> JobRunner:
         with _RUNNER_LOCK:
             if _RUNNER is None:
                 _RUNNER = JobRunner(settings.MAX_ACTIVE_JOBS)
+                _RUNNER.start_retention_cleanup()
     return _RUNNER

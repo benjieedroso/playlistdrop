@@ -54,6 +54,9 @@ ALLOWED_HOSTS = env_list(
 )
 
 INSTALLED_APPS = [
+    "django.contrib.auth",
+    "django.contrib.contenttypes",
+    "django.contrib.sessions",
     "django.contrib.staticfiles",
     "corsheaders",
     "rest_framework",
@@ -66,6 +69,9 @@ MIDDLEWARE = [
     # CORS preflight requests are answered before authentication is checked.
     "corsheaders.middleware.CorsMiddleware",
     "django.middleware.common.CommonMiddleware",
+    "django.contrib.sessions.middleware.SessionMiddleware",
+    "django.middleware.csrf.CsrfViewMiddleware",
+    "django.contrib.auth.middleware.AuthenticationMiddleware",
 ]
 
 # Optional shared-password protection for public deployments. When both values
@@ -148,9 +154,11 @@ if not DEBUG and FRONTEND_DIST.exists():
 STATICFILES_DIRS = _static_dirs
 
 REST_FRAMEWORK = {
-    "DEFAULT_AUTHENTICATION_CLASSES": [],
+    "DEFAULT_AUTHENTICATION_CLASSES": [
+        "rest_framework.authentication.SessionAuthentication",
+    ],
     "DEFAULT_PERMISSION_CLASSES": ["rest_framework.permissions.AllowAny"],
-    "UNAUTHENTICATED_USER": None,
+    "UNAUTHENTICATED_USER": "django.contrib.auth.models.AnonymousUser",
     "DEFAULT_RENDERER_CLASSES": ["rest_framework.renderers.JSONRenderer"],
     "DEFAULT_PARSER_CLASSES": ["rest_framework.parsers.JSONParser"],
     "EXCEPTION_HANDLER": "downloader.exceptions.api_exception_handler",
@@ -164,11 +172,53 @@ REST_FRAMEWORK = {
 # Maximum number of tracks accepted for one job.
 MAX_PLAYLIST_TRACKS = env_int("MAX_PLAYLIST_TRACKS", 200)
 
-# How many jobs / tracks are downloaded in parallel. Keep these modest so
-# YouTube does not rate-limit the app. Total simultaneous downloads is roughly
-# MAX_ACTIVE_JOBS * TRACK_CONCURRENCY.
+# Search uses TRACK_CONCURRENCY within each active job. Keep download and job
+# concurrency modest so YouTube does not rate-limit the app.
 MAX_ACTIVE_JOBS = env_int("MAX_ACTIVE_JOBS", 2)
-TRACK_CONCURRENCY = env_int("TRACK_CONCURRENCY", 2, minimum=1)
+TRACK_CONCURRENCY = env_int("TRACK_CONCURRENCY", 5, minimum=1)
+DOWNLOAD_CONCURRENCY = env_int("DOWNLOAD_CONCURRENCY", 10, minimum=1)
+CONVERSION_CONCURRENCY = env_int("CONVERSION_CONCURRENCY", 10, minimum=1)
+JOB_RETENTION_SECONDS = env_int("JOB_RETENTION_SECONDS", 180, minimum=0)
+KEEP_RECENT_JOBS = env_int("KEEP_RECENT_JOBS", 2, minimum=0)
+JOB_CLEANUP_INTERVAL_SECONDS = env_int("JOB_CLEANUP_INTERVAL_SECONDS", 30, minimum=5)
+FREE_JOB_RETENTION_SECONDS = env_int(
+    "FREE_JOB_RETENTION_SECONDS", env_int("JOB_RETENTION_SECONDS", 180, minimum=0), minimum=0
+)
+FREE_KEEP_RECENT_JOBS = env_int(
+    "FREE_KEEP_RECENT_JOBS", env_int("KEEP_RECENT_JOBS", 2, minimum=0), minimum=0
+)
+PRO_JOB_RETENTION_SECONDS = env_int("PRO_JOB_RETENTION_SECONDS", 30 * 24 * 60 * 60, minimum=0)
+PRO_KEEP_RECENT_JOBS = env_int("PRO_KEEP_RECENT_JOBS", 100, minimum=1)
+FREE_MAX_PLAYLIST_TRACKS = env_int("FREE_MAX_PLAYLIST_TRACKS", 10, minimum=1)
+STARTER_MAX_PLAYLIST_TRACKS = env_int("STARTER_MAX_PLAYLIST_TRACKS", 50, minimum=1)
+PRO_MAX_PLAYLIST_TRACKS = env_int("PRO_MAX_PLAYLIST_TRACKS", 100, minimum=1)
+ADVANCED_MAX_PLAYLIST_TRACKS = env_int(
+    "ADVANCED_MAX_PLAYLIST_TRACKS", MAX_PLAYLIST_TRACKS, minimum=1
+)
+
+PADDLE_ENVIRONMENT = os.getenv("PADDLE_ENVIRONMENT", "").strip().lower()
+PADDLE_CLIENT_TOKEN = os.getenv(
+    "PADDLE_CLIENT_TOKEN", os.getenv("PADDLE_CLIENT_SIDE_TOKEN", "")
+).strip()
+PADDLE_PRICE_ID = os.getenv("PADDLE_PRICE_ID", "").strip()
+PADDLE_WEBHOOK_SECRET = os.getenv("PADDLE_WEBHOOK_SECRET", "").strip()
+PADDLE_PRICE_IDS = {
+    "starter": {"month": os.getenv("PADDLE_PRICE_STARTER_MONTH", "").strip()},
+    "pro": {"month": os.getenv("PADDLE_PRICE_PRO_MONTH", "").strip()},
+    "advanced": {"month": os.getenv("PADDLE_PRICE_ADVANCED_MONTH", "").strip()},
+}
+PADDLE_PRICE_PLAN_MAP = {
+    price_id: plan
+    for plan, intervals in PADDLE_PRICE_IDS.items()
+    for price_id in intervals.values()
+    if price_id
+}
+
+SESSION_COOKIE_HTTPONLY = True
+SESSION_COOKIE_SAMESITE = "Lax"
+SESSION_COOKIE_SECURE = not DEBUG
+CSRF_COOKIE_SAMESITE = "Lax"
+CSRF_COOKIE_SECURE = not DEBUG
 
 # MP3 encoding mode: "cbr" (constant bitrate) or "vbr" (variable bitrate).
 # VBR is 2-3x faster and gives better quality per bitrate.
@@ -205,7 +255,7 @@ YTDLP_SEARCH_RESULTS = env_int("YTDLP_SEARCH_RESULTS", 2, minimum=1)
 
 # YouTube Data API v3 key (optional). If set, used for faster structured search.
 # Get from: https://console.cloud.google.com/apis/credentials
-# Quota: 10,000 units/day (1 search = 100 units)
+# The default quota is 100 search.list calls/day; one 50-track playlist can use 50.
 YOUTUBE_API_KEY = os.getenv("YOUTUBE_API_KEY", "").strip()
 
 # Keep test runs out of the real rotating log file.

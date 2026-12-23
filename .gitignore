@@ -26,3 +26,6 @@ frontend/.vite/
 .idea/
 .DS_Store
 Thumbs.db
+
+# Local Fly CLI authentication/configuration
+.flyconfig/

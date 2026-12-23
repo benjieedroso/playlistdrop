@@ -1,0 +1,4 @@
+services:
+  playlistdrop:
+    volumes:
+      - /srv/playlistdrop:/data

@@ -7,7 +7,8 @@ import {
 } from "react";
 import { useNavigate } from "react-router-dom";
 import { Check, Sparkles } from "lucide-react";
-import { api, errorMessage } from "../api";
+import { useAccount } from "../AccountContext";
+import { api, ApiError, errorMessage, planLabel } from "../api";
 import { HeroArt } from "../components/HeroArt";
 import { HowItWorks } from "../components/HowItWorks";
 import { LibrarySection } from "../components/LibrarySection";
@@ -32,6 +33,7 @@ function isAbortError(error: unknown): boolean {
 export function HomePage() {
   const navigate = useNavigate();
   const { pushToast } = useToast();
+  const { account } = useAccount();
 
   const [url, setUrl] = useState("");
   const [preview, setPreview] = useState<PlaylistPreview | null>(null);
@@ -59,7 +61,11 @@ export function HomePage() {
       .then((list) => setJobs(list))
       .catch((error) => {
         if (!isAbortError(error)) {
-          pushToast(errorMessage(error), "error");
+          if (error instanceof ApiError && [401, 403].includes(error.status)) {
+            setJobs([]);
+          } else {
+            pushToast(errorMessage(error), "error");
+          }
         }
       })
       .finally(() => {
@@ -183,7 +189,11 @@ export function HomePage() {
       const job = await api.createJob(preview.url);
       navigate(`/job/${job.id}`);
     } catch (error) {
-      pushToast(errorMessage(error), "error");
+      if (error instanceof ApiError && [401, 403].includes(error.status)) {
+        navigate("/account");
+      } else {
+        pushToast(errorMessage(error), "error");
+      }
       setStarting(false);
     }
   }, [navigate, preview, pushToast, starting]);
@@ -211,7 +221,11 @@ export function HomePage() {
                 <Sparkles size={13} aria-hidden="true" />
                 Spotify playlist → MP3
               </span>
-              <span className="hero-eyebrow-note">No login. No extension.</span>
+              <span className="hero-eyebrow-note">
+                {account
+                  ? `${planLabel(account.plan_code)} plan · up to ${account.max_tracks} songs`
+                  : "Free account · up to 10 songs"}
+              </span>
             </div>
 
             <h1 id="hero-title" className="hero-title">
@@ -221,8 +235,12 @@ export function HomePage() {
             </h1>
 
             <p className="hero-lede">
-              Paste a public Spotify playlist link. We read every track, find the best original
-              audio, and hand you tagged 320 kbps MP3s — as one tidy ZIP or individual files.
+              {account
+                ? account.is_pro
+                  ? `Paste a public Spotify playlist link. Your ${planLabel(account.plan_code)} plan supports up to ${account.max_tracks} songs per playlist.`
+                  : `Paste a public Spotify playlist link. Your Free plan supports up to ${account.max_tracks} songs; upgrade for up to ${account.advanced_max_tracks}.`
+                : "Paste a public Spotify playlist link. Free accounts can download up to 10 songs; paid plans support up to 200."}{" "}
+              Get tagged MP3s as one tidy ZIP or individual files.
             </p>
 
             <UrlForm

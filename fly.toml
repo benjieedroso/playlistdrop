@@ -11,23 +11,33 @@ primary_region = 'sin'
 [env]
   DJANGO_DEBUG = "false"
   PLAYLISTDROP_DATA_DIR = "/data"
+  MAX_ACTIVE_JOBS = "1"
+  TRACK_CONCURRENCY = "2"
+  DOWNLOAD_CONCURRENCY = "3"
+  CONVERSION_CONCURRENCY = "1"
+  JOB_RETENTION_SECONDS = "180"
+  KEEP_RECENT_JOBS = "2"
+  JOB_CLEANUP_INTERVAL_SECONDS = "30"
+  FREE_MAX_PLAYLIST_TRACKS = "10"
+  FREE_JOB_RETENTION_SECONDS = "180"
+  FREE_KEEP_RECENT_JOBS = "2"
+  PRO_JOB_RETENTION_SECONDS = "2592000"
+  PRO_KEEP_RECENT_JOBS = "100"
+  PADDLE_ENVIRONMENT = "production"
 
 [http_service]
   internal_port = 8000
   force_https = true
   auto_stop_machines = 'stop'
   auto_start_machines = true
-  min_machines_running = 0
+  min_machines_running = 1
   processes = ['app']
 
 [[vm]]
-  memory = '1gb'
-  cpu_kind = 'shared'
+  memory = '2gb'
+  cpu_kind = 'performance'
   cpus = 1
 
 [mounts]
   source = "playlistdrop_data"
   destination = "/data"
-
-[deploy]
-  release_command = "python manage.py migrate"

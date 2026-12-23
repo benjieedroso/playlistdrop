@@ -58,7 +58,9 @@ In the Wasmer dashboard (or via CLI), add these **Environment Variables**:
 | `MP3_BITRATE` | No | `320k` (default) — `128k`, `160k`, `192k`, `256k`, `320k` |
 | `MAX_PLAYLIST_TRACKS` | No | `200` (default) |
 | `MAX_ACTIVE_JOBS` | No | `2` (default) |
-| `TRACK_CONCURRENCY` | No | `2` (default) |
+| `TRACK_CONCURRENCY` | No | `5` (default) |
+| `DOWNLOAD_CONCURRENCY` | No | `10` (default) |
+| `YOUTUBE_API_KEY` | No | Optional; enables YouTube Data API v3 search |
 | `YTDLP_JS_RUNTIME` | No | `node` (default) — `auto`, `node`, `deno`, `bun`, `quickjs` |
 | `YTDLP_REMOTE_COMPONENTS` | No | `ejs:github` (default) |
 | `PORT` | **Yes** | Wasmer sets this automatically — **do not override** |
@@ -271,7 +273,8 @@ This adds HTTP Basic Auth via Django middleware. Works with both Vercel rewrites
 ### "Disk full" / "No space left"
 - Wasmer free tier has limited disk
 - Increase `MAX_PLAYLIST_TRACKS` cautiously
-- Add a cleanup cron: `python manage.py cleanup_jobs --days 7`
+- Finished drops are automatically removed after `JOB_RETENTION_SECONDS`;
+  `KEEP_RECENT_JOBS` controls how many recent finished drops remain visible.
 
 ---
 

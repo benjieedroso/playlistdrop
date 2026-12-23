@@ -7,7 +7,7 @@ import re
 import shutil
 import threading
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from datetime import datetime
 from pathlib import Path
 from typing import Any
@@ -280,6 +280,12 @@ def search_candidates(
     if cancel_event.is_set():
         raise TrackCancelled()
 
+    logger.info(
+        "Searching track %02d: %s - %s",
+        track.position,
+        track.artist_line,
+        track.title,
+    )
     query = build_search_query(
         {"title": track.title, "artists": track.artists or []}
     )
@@ -385,6 +391,7 @@ def _download_candidate(
 
     last_progress_write = {"time": 0.0}
     started = {"value": False}
+    last_logged_progress = {"bucket": 0}
 
     def progress_hook(status: dict[str, Any]) -> None:
         if cancel_event.is_set():
@@ -401,8 +408,25 @@ def _download_candidate(
             except (TypeError, ValueError, ZeroDivisionError):
                 ratio = 0.0
 
+            if total:
+                percent = int(ratio * 100)
+                bucket = percent // 25
+                if bucket > last_logged_progress["bucket"]:
+                    last_logged_progress["bucket"] = bucket
+                    logger.info(
+                        "Download progress for track %s (%s): %d%%",
+                        track_id,
+                        candidate.get("title", candidate["id"]),
+                        percent,
+                    )
+
             if not started["value"]:
                 started["value"] = True
+                logger.info(
+                    "Audio transfer started for track %s (%s)",
+                    track_id,
+                    candidate.get("title", candidate["id"]),
+                )
                 _progress_update(
                     track_id,
                     status=TrackStatus.DOWNLOADING,
@@ -418,6 +442,11 @@ def _download_candidate(
                     stage=f"Downloading audio · {int(ratio * 100)}%",
                 )
         elif state == "finished":
+            logger.info(
+                "Audio transfer finished for track %s (%s)",
+                track_id,
+                candidate.get("title", candidate["id"]),
+            )
             _progress_update(
                 track_id,
                 progress=88.0,
@@ -537,15 +566,26 @@ def _download_track(
         job.job_dir.mkdir(parents=True, exist_ok=True)
         now = timezone.now()
 
+        has_pre_candidates = bool(pre_candidates)
+        logger.info(
+            "Starting download for track %02d/%02d: %s - %s",
+            track.position,
+            job.total_tracks,
+            track.artist_line,
+            track.title,
+        )
         _update_track(
             track.id,
-            status=TrackStatus.SEARCHING,
-            stage="Finding the best match",
-            progress=2.0,
+            status=(TrackStatus.DOWNLOADING if has_pre_candidates else TrackStatus.SEARCHING),
+            stage=("Starting audio download" if has_pre_candidates else "Finding the best match"),
+            progress=(5.0 if has_pre_candidates else 2.0),
             error="",
-            youtube_id="",
-            youtube_title="",
-            youtube_url="",
+            # Keep the match shown during the parallel search phase. The
+            # download worker should not make an already matched track look
+            # like it has gone back to searching.
+            youtube_id="" if not has_pre_candidates else track.youtube_id,
+            youtube_title="" if not has_pre_candidates else track.youtube_title,
+            youtube_url="" if not has_pre_candidates else track.youtube_url,
             filename="",
             file_size=0,
             attempts=track.attempts + 1,
@@ -554,7 +594,7 @@ def _download_track(
         )
 
         # Use pre-searched candidates if provided, otherwise search now
-        if pre_candidates:
+        if pre_candidates is not None:
             candidates = pre_candidates
             logger.debug("Using pre-searched candidates for track %s", track_id)
         else:
@@ -568,11 +608,18 @@ def _download_track(
         raw_path: Path | None = None
         last_error: BaseException | None = None
 
-        for candidate in candidates:
+        for attempt_number, candidate in enumerate(candidates, start=1):
             if cancel_event.is_set():
                 raise TrackCancelled()
             attempt_dir = raw_dir / candidate["id"]
             try:
+                logger.info(
+                    "Trying match %d/%d for track %02d: %s",
+                    attempt_number,
+                    len(candidates),
+                    track.position,
+                    candidate.get("title", candidate["id"]),
+                )
                 raw_path, info = _download_candidate(
                     candidate, track.id, attempt_dir, cancel_event
                 )
@@ -658,7 +705,7 @@ def _convert_and_tag_track(
     chosen: dict[str, Any],
     chosen_info: dict[str, Any],
 ) -> None:
-    """Phase 3: Convert to MP3, tag with ID3, and move to final location."""
+    """Convert one downloaded track to MP3, tag it, and move it into place."""
     close_old_connections()
     tmp_mp3: Path | None = None
     job_id = None
@@ -686,6 +733,14 @@ def _convert_and_tag_track(
             youtube_id=chosen["id"],
             youtube_title=youtube_title[:500],
             youtube_url=chosen["url"],
+        )
+
+        logger.info(
+            "Converting track %02d/%02d: %s - %s",
+            track.position,
+            job.total_tracks,
+            track.artist_line,
+            track.title,
         )
 
         filename = build_track_filename(track.position, track.artists or [], track.title)
@@ -850,116 +905,155 @@ def process_job(job_id, cancel_event: threading.Event) -> None:
         # ============================================================
         search_results: dict[str, list[dict[str, Any]]] = {}
         search_workers = max(1, min(settings.TRACK_CONCURRENCY * 2, len(track_list)))
+        search_started = time.monotonic()
         
         logger.info("Starting parallel search phase for %d tracks (workers=%d)", len(track_list), search_workers)
+        logger.info(
+            "YouTube search provider: %s",
+            "Data API v3 with yt-dlp fallback"
+            if settings.YOUTUBE_API_KEY
+            else "yt-dlp (YOUTUBE_API_KEY is not configured)",
+        )
         
+        # ============================================================
+        # Search all tracks concurrently. As each search completes, start its
+        # download immediately instead of waiting at a full-playlist barrier.
+        # A single conversion worker handles completed downloads in the background.
+        # ============================================================
+        download_workers = max(1, min(settings.DOWNLOAD_CONCURRENCY, len(track_ids)))
+        conversion_workers = max(1, min(settings.CONVERSION_CONCURRENCY, len(track_ids)))
+        logger.info(
+            "Starting search/download pipeline for %d tracks (search workers=%d, download workers=%d, conversion workers=%d)",
+            len(track_ids),
+            search_workers,
+            download_workers,
+            conversion_workers,
+        )
+
+        def download_and_log(track_id, candidates):
+            started = time.monotonic()
+            result = _download_track(
+                track_id,
+                cancel_event,
+                candidates,
+            )
+            logger.info(
+                "Download %s for track %s in %.1fs",
+                "completed" if result else "did not complete",
+                track_id,
+                time.monotonic() - started,
+            )
+            return result
+
+        def convert_and_log(track_id, raw_path, chosen, chosen_info) -> bool:
+            started = time.monotonic()
+            _convert_and_tag_track(track_id, cancel_event, raw_path, chosen, chosen_info)
+            completed = Track.objects.filter(
+                pk=track_id, status=TrackStatus.COMPLETED
+            ).exists()
+            logger.info(
+                "Conversion %s for track %s in %.1fs",
+                "completed" if completed else "did not complete",
+                track_id,
+                time.monotonic() - started,
+            )
+            return completed
+
+        completed_in_run = 0
+        conversion_futures = []
+        search_complete_logged = False
         with ThreadPoolExecutor(
-            max_workers=search_workers, thread_name_prefix=f"pd-search-{str(job_id)[:8]}"
-        ) as search_pool:
-            # Submit search tasks
-            search_futures = {}
-            for track in track_list:
-                if cancel_event.is_set():
-                    break
-                future = search_pool.submit(_search_candidates_safe, track, cancel_event)
-                search_futures[future] = track.id
-            
-            # Collect results
-            for future in as_completed(search_futures):
-                if cancel_event.is_set():
-                    break
-                track_id = search_futures[future]
-                try:
-                    candidates = future.result()
-                    if candidates:
-                        search_results[track_id] = candidates
-                        # Update track with first candidate info for progress display
-                        first = candidates[0]
-                        Track.objects.filter(pk=track_id).update(
-                            youtube_id=first["id"],
-                            youtube_title=first.get("title", "")[:500],
-                            youtube_url=first.get("url", ""),
-                            status=TrackStatus.SEARCHING,
-                            stage="Found match, starting download",
-                            progress=5.0,
-                        )
-                except Exception as exc:  # noqa: BLE001
-                    logger.exception("Search failed for track %s", track_id)
-                    # Will be handled in download phase
-
-        if cancel_event.is_set():
-            _cancel_remaining_tracks(job_id, cancel_event)
-            _finalize_job(job_id, cancel_event)
-            return
-
-        logger.info("Search phase complete: %d/%d tracks have candidates", len(search_results), len(track_ids))
-
-        # ============================================================
-        # Phase 2: Parallel DOWNLOAD (network-bound, high concurrency)
-        # ============================================================
-        # Download workers can be higher than convert workers since they're I/O bound
-        download_workers = max(1, min(settings.TRACK_CONCURRENCY * 2, len(track_ids)))
-
-        logger.info("Starting parallel download phase for %d tracks (workers=%d)", len(track_ids), download_workers)
-
-        # Store downloaded raw files for convert phase
-        download_results: dict[str, tuple[Path, dict[str, Any], dict[str, Any]]] = {}
-
-        with ThreadPoolExecutor(
-            max_workers=download_workers, thread_name_prefix=f"pd-download-{str(job_id)[:8]}"
-        ) as download_pool:
-            download_futures = {}
-            for track_id in track_ids:
-                if cancel_event.is_set():
-                    break
-                future = download_pool.submit(
-                    _download_track, track_id, cancel_event, search_results.get(track_id)
-                )
-                download_futures[future] = track_id
-
-            for future in as_completed(download_futures):
-                if cancel_event.is_set():
-                    break
-                track_id = download_futures[future]
-                try:
-                    result = future.result()
-                    if result:
-                        download_results[track_id] = result
-                except Exception as exc:  # noqa: BLE001
-                    logger.exception("Download failed for track %s", track_id)
-
-        if cancel_event.is_set():
-            _cancel_remaining_tracks(job_id, cancel_event)
-            _finalize_job(job_id, cancel_event)
-            return
-
-        logger.info("Download phase complete: %d/%d tracks downloaded", len(download_results), len(track_ids))
-
-        # ============================================================
-        # Phase 3: Parallel CONVERT + TAG + MOVE (CPU-bound, low concurrency)
-        # ============================================================
-        convert_workers = max(1, min(settings.TRACK_CONCURRENCY, len(download_results)))
-
-        logger.info("Starting parallel convert phase for %d tracks (workers=%d)", len(download_results), convert_workers)
-
-        with ThreadPoolExecutor(
-            max_workers=convert_workers, thread_name_prefix=f"pd-convert-{str(job_id)[:8]}"
+            max_workers=conversion_workers, thread_name_prefix=f"pd-convert-{str(job_id)[:8]}"
         ) as convert_pool:
-            convert_futures = {}
-            for track_id, (raw_path, chosen, chosen_info) in download_results.items():
-                if cancel_event.is_set():
-                    break
-                future = convert_pool.submit(
-                    _convert_and_tag_track, track_id, cancel_event, raw_path, chosen, chosen_info
-                )
-                convert_futures[future] = track_id
+            with ThreadPoolExecutor(
+                max_workers=download_workers,
+                thread_name_prefix=f"pd-download-{str(job_id)[:8]}",
+            ) as download_pool:
+                with ThreadPoolExecutor(
+                    max_workers=search_workers,
+                    thread_name_prefix=f"pd-search-{str(job_id)[:8]}",
+                ) as search_pool:
+                    search_futures = {
+                        search_pool.submit(_search_candidates_safe, track, cancel_event): track.id
+                        for track in track_list
+                    }
+                    pending_search = set(search_futures)
+                    pending_download = set()
+                    download_track_ids = {}
 
-            for future in as_completed(convert_futures):
-                track_id = convert_futures[future]
+                    while pending_search or pending_download:
+                        done, _ = wait(
+                            pending_search | pending_download,
+                            return_when=FIRST_COMPLETED,
+                        )
+                        for future in done:
+                            if future in pending_search:
+                                pending_search.remove(future)
+                                track_id = search_futures[future]
+                                try:
+                                    candidates = future.result()
+                                except Exception:  # noqa: BLE001
+                                    logger.exception("Search failed for track %s", track_id)
+                                    candidates = None
+
+                                if not cancel_event.is_set():
+                                    if candidates:
+                                        search_results[track_id] = candidates
+                                        first = candidates[0]
+                                        Track.objects.filter(pk=track_id).update(
+                                            youtube_id=first["id"],
+                                            youtube_title=first.get("title", "")[:500],
+                                            youtube_url=first.get("url", ""),
+                                            status=TrackStatus.SEARCHING,
+                                            stage="Found match, starting download",
+                                            progress=5.0,
+                                        )
+                                    download_future = download_pool.submit(
+                                        download_and_log,
+                                        track_id,
+                                        candidates if candidates else None,
+                                    )
+                                    pending_download.add(download_future)
+                                    download_track_ids[download_future] = track_id
+                            else:
+                                pending_download.remove(future)
+                                track_id = download_track_ids.pop(future)
+                                try:
+                                    result = future.result()
+                                    if result and not cancel_event.is_set():
+                                        raw_path, chosen, chosen_info = result
+                                        conversion_futures.append(
+                                            convert_pool.submit(
+                                                convert_and_log,
+                                                track_id,
+                                                raw_path,
+                                                chosen,
+                                                chosen_info,
+                                            )
+                                        )
+                                except Exception:  # noqa: BLE001
+                                    logger.exception("Could not download track %s", track_id)
+
+                        if not pending_search and not search_complete_logged:
+                            search_complete_logged = True
+                            logger.info(
+                                "Search phase complete: %d/%d tracks have candidates in %.1fs",
+                                len(search_results),
+                                len(track_ids),
+                                time.monotonic() - search_started,
+                            )
+
+            for future in conversion_futures:
                 try:
-                    future.result()
-                except Exception as exc:  # noqa: BLE001
-                    logger.exception("Convert/tag failed for track %s", track_id)
+                    completed_in_run += int(future.result())
+                except Exception:  # noqa: BLE001
+                    logger.exception("Conversion worker failed unexpectedly")
+
+        logger.info(
+            "Download/conversion phase complete: %d/%d tracks completed",
+            completed_in_run,
+            len(track_ids),
+        )
 
         # Any queued/active track left after cancellation should not stay pending.
         if cancel_event.is_set():

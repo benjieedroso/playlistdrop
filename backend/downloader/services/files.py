@@ -35,10 +35,21 @@ COVER_HEADERS = {
 
 @lru_cache(maxsize=1)
 def get_ffmpeg_exe() -> str:
-    """Path to the system FFmpeg binary."""
+    """Path to FFmpeg, preferring a system install then the bundled binary."""
     path = shutil.which("ffmpeg")
-    if not path:
-        raise RuntimeError("ffmpeg not found in PATH. Install ffmpeg or ensure it's available.")
+    if path:
+        return path
+
+    try:
+        import imageio_ffmpeg
+
+        path = imageio_ffmpeg.get_ffmpeg_exe()
+    except (ImportError, RuntimeError) as exc:
+        raise RuntimeError(
+            "ffmpeg not found. Install ffmpeg in PATH or install the imageio-ffmpeg package."
+        ) from exc
+    if not Path(path).is_file():
+        raise RuntimeError(f"Bundled ffmpeg binary does not exist: {path}")
     return path
 
 

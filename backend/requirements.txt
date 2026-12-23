@@ -6,3 +6,4 @@ mutagen>=1.47
 requests>=2.32
 zipstream-ng>=1.8
 python-dotenv>=1.0
+imageio-ffmpeg>=0.5.1
