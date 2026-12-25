@@ -12,28 +12,12 @@ from downloader.views import (
     TrackDownloadView,
     TrackRetryView,
 )
-from downloader.account_views import (
-    AccountView,
-    CsrfView,
-    LoginView,
-    LogoutView,
-    PaddleWebhookView,
-    PaddlePricingContextView,
-    RegisterView,
-)
 
 app_name = "downloader"
 
 urlpatterns = [
     path("", ApiIndexView.as_view(), name="api-index"),
     path("health/", HealthView.as_view(), name="health"),
-    path("csrf/", CsrfView.as_view(), name="csrf"),
-    path("account/register/", RegisterView.as_view(), name="account-register"),
-    path("account/login/", LoginView.as_view(), name="account-login"),
-    path("account/logout/", LogoutView.as_view(), name="account-logout"),
-    path("account/", AccountView.as_view(), name="account"),
-    path("billing/paddle/webhook/", PaddleWebhookView.as_view(), name="paddle-webhook"),
-    path("billing/pricing-context/", PaddlePricingContextView.as_view(), name="paddle-pricing-context"),
     path("resolve/", ResolvePlaylistView.as_view(), name="resolve-playlist"),
     path("jobs/", JobListCreateView.as_view(), name="job-list"),
     path("jobs/<uuid:job_id>/", JobDetailView.as_view(), name="job-detail"),

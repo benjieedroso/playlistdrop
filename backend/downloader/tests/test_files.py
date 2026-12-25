@@ -4,7 +4,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from django.test import SimpleTestCase
+from django.test import SimpleTestCase, override_settings
 from mutagen.id3 import APIC
 from mutagen.mp3 import MP3
 
@@ -110,7 +110,8 @@ class AudioConversionTests(SimpleTestCase):
     def test_convert_and_tag(self):
         raw = self._make_silence(1.2)
         out = self.tmp / "out.mp3"
-        convert_to_mp3(raw, out, bitrate="192k")
+        with override_settings(MP3_BITRATE_MODE="cbr", MP3_BITRATE="192k"):
+            convert_to_mp3(raw, out)
 
         audio = MP3(str(out))
         self.assertAlmostEqual(audio.info.bitrate, 192000, delta=2)

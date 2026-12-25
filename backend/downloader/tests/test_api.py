@@ -138,7 +138,6 @@ class ApiTestBase(TestCase):
             "status": JobStatus.PARTIAL,
             "run_id": self.runner.run_id,
             "total_tracks": len(tracks),
-            "mp3_bitrate": "320k",
         }
         defaults.update(overrides)
         job = Job.objects.create(**defaults)
@@ -175,7 +174,7 @@ class HealthAndIndexTests(ApiTestBase):
         data = response.json()
         self.assertEqual(data["status"], "ok")
         self.assertTrue(data["ffmpeg"])
-        self.assertEqual(data["mp3_bitrate"], "320k")
+        self.assertEqual(data["mp3_cbr_bitrate"], "320k")
         self.assertFalse(data["spotify_web_api"])
 
     def test_api_index_lists_endpoints(self):
@@ -255,7 +254,7 @@ class JobCreateTests(ApiTestBase):
         self.assertEqual(data["playlist_name"], "Sample Three")
         self.assertEqual(data["status"], "queued")
         self.assertEqual(data["total_tracks"], 3)
-        self.assertEqual(data["mp3_bitrate"], "320k")
+        self.assertEqual(data["mp3_cbr_bitrate"], "320k")
         self.assertEqual(len(data["tracks"]), 3)
         self.assertEqual(
             [(t["position"], t["title"], t["artists"], t["status"]) for t in data["tracks"]],

@@ -1,13 +1,11 @@
 import { useEffect } from "react";
 import { Navigate, Route, Routes, useLocation } from "react-router-dom";
-import { AccountProvider } from "./AccountContext";
 import { SiteFooter, SiteHeader } from "./components/SiteChrome";
 import { HomePage } from "./pages/HomePage";
-import { AccountPage } from "./pages/AccountPage";
 import { JobPage } from "./pages/JobPage";
 import { NotFoundPage } from "./pages/NotFoundPage";
-import { PricingPage } from "./pages/PricingPage";
-import { WelcomePage } from "./pages/WelcomePage";
+import { TermsPage } from "./pages/TermsPage";
+import { PrivacyPage } from "./pages/PrivacyPage";
 
 /** Scroll to the top on route change, or to the anchored section on hash links. */
 function ScrollManager() {
@@ -29,7 +27,7 @@ function ScrollManager() {
 
 export default function App() {
   return (
-    <AccountProvider>
+    <>
       <ScrollManager />
       <a className="skip-link" href="#main">
         Skip to content
@@ -39,14 +37,13 @@ export default function App() {
         <Routes>
           <Route path="/" element={<HomePage />} />
           <Route path="/job/:jobId" element={<JobPage />} />
-          <Route path="/account" element={<AccountPage />} />
-          <Route path="/pricing" element={<PricingPage />} />
-          <Route path="/welcome" element={<WelcomePage />} />
+          <Route path="/terms" element={<TermsPage />} />
+          <Route path="/privacy" element={<PrivacyPage />} />
           <Route path="/index.html" element={<Navigate to="/" replace />} />
           <Route path="*" element={<NotFoundPage />} />
         </Routes>
       </main>
       <SiteFooter />
-    </AccountProvider>
+    </>
   );
 }

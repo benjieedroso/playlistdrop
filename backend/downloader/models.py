@@ -4,7 +4,6 @@ import uuid
 from pathlib import Path
 
 from django.conf import settings
-from django.utils import timezone
 from django.db import models
 
 
@@ -53,13 +52,6 @@ RETRYABLE_TRACK_STATUSES = {
 
 class Job(models.Model):
     id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
-    owner = models.ForeignKey(
-        settings.AUTH_USER_MODEL,
-        related_name="playlist_jobs",
-        null=True,
-        blank=True,
-        on_delete=models.CASCADE,
-    )
     playlist_url = models.URLField(max_length=1000)
     playlist_id = models.CharField(max_length=64, blank=True, db_index=True)
     playlist_name = models.CharField(max_length=300)
@@ -171,35 +163,3 @@ class Track(models.Model):
     def file_path(self) -> Path:
         return self.job.track_file_path(self.filename)
 
-
-class Subscription(models.Model):
-    user = models.OneToOneField(
-        settings.AUTH_USER_MODEL,
-        related_name="subscription",
-        on_delete=models.CASCADE,
-    )
-    provider = models.CharField(max_length=32, default="paddle")
-    provider_customer_id = models.CharField(max_length=128, blank=True)
-    provider_subscription_id = models.CharField(max_length=128, unique=True)
-    provider_price_id = models.CharField(max_length=128, blank=True)
-    plan_code = models.CharField(max_length=16, default="starter")
-    status = models.CharField(max_length=32, default="inactive", db_index=True)
-    cancel_url = models.URLField(max_length=1000, blank=True)
-    current_period_end = models.DateTimeField(null=True, blank=True)
-    updated_at = models.DateTimeField(auto_now=True)
-
-    @property
-    def is_pro(self) -> bool:
-        return self.status in {"active", "trialing"} and (
-            self.current_period_end is None or self.current_period_end > timezone.now()
-        )
-
-    @property
-    def max_tracks(self) -> int:
-        plan_limits = {
-            "starter": settings.STARTER_MAX_PLAYLIST_TRACKS,
-            "pro": settings.PRO_MAX_PLAYLIST_TRACKS,
-            "advanced": min(settings.ADVANCED_MAX_PLAYLIST_TRACKS, settings.MAX_PLAYLIST_TRACKS),
-        }
-        plan_limit = plan_limits.get(self.plan_code, plan_limits["starter"])
-        return min(plan_limit, settings.MAX_PLAYLIST_TRACKS)

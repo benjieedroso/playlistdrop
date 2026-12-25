@@ -276,16 +276,6 @@ Copy `.env.example` to `.env` in the project root (or `backend/.env`) and edit a
 | `JOB_RETENTION_SECONDS` | `180` | Delete finished drops and their files after this many seconds. |
 | `KEEP_RECENT_JOBS` | `2` | Keep at most this many recent finished drops until their retention time expires. |
 | `JOB_CLEANUP_INTERVAL_SECONDS` | `30` | How often the app checks for expired drops. |
-| `FREE_MAX_PLAYLIST_TRACKS` | `10` | Maximum tracks in one Free playlist job. |
-| `STARTER_MAX_PLAYLIST_TRACKS`, `PRO_MAX_PLAYLIST_TRACKS`, `ADVANCED_MAX_PLAYLIST_TRACKS` | `50`, `100`, `200` | Paid per-job song caps; Advanced is also capped by `MAX_PLAYLIST_TRACKS`. |
-| `FREE_JOB_RETENTION_SECONDS` | `180` | Free drop file retention. |
-| `FREE_KEEP_RECENT_JOBS` | `2` | Maximum recent Free drops while they remain within retention. |
-| `PRO_JOB_RETENTION_SECONDS` | `2592000` | Pro drop retention (30 days). |
-| `PRO_KEEP_RECENT_JOBS` | `100` | Maximum recent Pro drops during retention. |
-| `PADDLE_ENVIRONMENT` | set explicitly | Set to `production` for live Paddle billing or `sandbox` for testing. |
-| `PADDLE_CLIENT_TOKEN`, `PADDLE_PRICE_ID`, `PADDLE_WEBHOOK_SECRET` | empty | Legacy single-price account checkout settings. |
-| `PADDLE_CLIENT_SIDE_TOKEN` | empty | Public client-side token (`live_` for production, `test_` for sandbox) returned by the pricing-context API; the server API key is never bundled or returned. |
-| `PADDLE_PRICE_STARTER_MONTH`, `PADDLE_PRICE_PRO_MONTH`, `PADDLE_PRICE_ADVANCED_MONTH` | empty | Monthly Paddle price IDs for Starter, Pro, and Advanced. |
 | `YOUTUBE_API_KEY` | empty | Optional YouTube Data API v3 key for faster structured search; yt-dlp is used as fallback. |
 | `YTDLP_SEARCH_RESULTS` | `6` | YouTube results scored per track. |
 | `YTDLP_JS_RUNTIME` | `auto` | JS runtime for yt-dlp: `auto`, `node`, `deno`, `quickjs`, or `bun`. |
@@ -295,22 +285,17 @@ Copy `.env.example` to `.env` in the project root (or `backend/.env`) and edit a
 | `PORT` | `8000` | Port Gunicorn binds to in production (Docker/systemd). |
 | `GUNICORN_THREADS` | `8` | Worker threads in `deploy/gunicorn.conf.py`. Workers stay at 1. |
 | `GUNICORN_TIMEOUT` | `900` | Gunicorn request timeout in seconds. |
+| `VITE_BUY_ME_A_COFFEE_URL` | `https://buymeacoffee.com/benjieedroz` | Frontend build-time link for the Buy Me a Coffee support button. |
 
-### Paddle subscriptions and pricing
+### Support the developer
 
-The pricing page is at `/pricing`. It uses Paddle.js `PricePreview` to show
-localized Paddle totals and opens one-page overlay checkout for the selected
-monthly price. Set `PADDLE_ENVIRONMENT=production` (or `sandbox` for testing),
-the three matching monthly price IDs, and a matching client-side token (`live_`
-for production, `test_` for sandbox) as `PADDLE_CLIENT_SIDE_TOKEN` in the
-environment. The backend server API key is never sent to the frontend. The signed
-subscription webhook is `https://your-domain/api/billing/paddle/webhook/`. Set the
-same three price IDs in the backend environment so webhooks map subscriptions to
-the correct plan. The `/welcome` route is the checkout success destination.
+PlaylistDrop has no accounts, subscriptions, or in-app billing. The site includes a
+Buy Me a Coffee button in the header and footer that opens your Buy Me a Coffee page
+in a new tab. Set `VITE_BUY_ME_A_COFFEE_URL` in the frontend build environment (or
+edit `frontend/src/config.ts`) if your handle differs.
 
-Paddle's default payment link should point to `https://your-domain/pricing`,
-not localhost. On Fly, keep the live token, price IDs, and webhook secret in Fly
-secrets. Sandbox checkout and catalog data are separate from production.
+A **GCash** button in the header and footer opens a modal with the QR code image at
+`frontend/public/gcash-qr.jpg`. Replace that file to update the payment QR code.
 
 Runtime files (SQLite DB, `media/jobs/<job-id>/tracks/*.mp3`, logs in `data/logs/`) are stored under `PLAYLISTDROP_DATA_DIR`.
 
@@ -323,10 +308,9 @@ All endpoints live under `/api/` and speak JSON. Errors use `{ "detail": "human 
 | Method | Path | Description |
 | --- | --- | --- |
 | `GET` | `/api/health/` | Status, FFmpeg availability, whether Spotify API credentials are set. |
-| `GET` | `/api/billing/pricing-context/` | Returns a proxy-provided country code when available; otherwise omits it for Paddle IP detection. |
 | `POST` | `/api/resolve/` | Body `{ "url": "..." }`. Returns a normalized playlist preview. |
-| `GET` | `/api/jobs/` | Signed-in user's recent jobs (up to 100), newest first. |
-| `POST` | `/api/jobs/` | Signed-in users only. Free, Starter, Pro, and Advanced use their configured per-plan track limits. |
+| `GET` | `/api/jobs/` | Recent jobs (up to 30), newest first. |
+| `POST` | `/api/jobs/` | Create a job, up to `MAX_PLAYLIST_TRACKS` tracks. |
 | `GET` | `/api/jobs/{job_id}/` | Job detail with tracks, counts, progress, and action flags. |
 | `DELETE` | `/api/jobs/{job_id}/` | Delete a finished job and its files. Active jobs return `409 job_active`. |
 | `POST` | `/api/jobs/{job_id}/cancel/` | Request cancellation (`202`); finished jobs return `409 job_not_active`. |
@@ -342,10 +326,9 @@ Job statuses: `queued`, `processing`, `completed`, `partial`, `failed`, `cancell
 
 ## Maintenance
 
-Free finished drops are automatically deleted after three minutes, keeping up to
-the two newest finished drops until they reach that age. Pro retention uses
-`PRO_JOB_RETENTION_SECONDS` and `PRO_KEEP_RECENT_JOBS`. To manually remove
-terminal jobs older than a chosen number of days (run from `backend/`):
+Finished drops are automatically deleted after three minutes (`JOB_RETENTION_SECONDS`),
+keeping up to `KEEP_RECENT_JOBS` newest finished drops until they reach that age. To
+manually remove terminal jobs older than a chosen number of days (run from `backend/`):
 
 ```bash
 python manage.py cleanup_jobs --days 7            # actually delete
@@ -418,7 +401,7 @@ playlistdrop/
 - **Matching is heuristic.** Tracks are matched to YouTube audio, not Spotify's own streams. Rare songs, live-only versions, or uploads missing from YouTube may fail or match an alternate version — each failed track has its own error message and retry button.
 - **YouTube verification / rate limits.** If YouTube asks for a bot check, wait a moment and retry the failed tracks. Lower `MAX_ACTIVE_JOBS` / `DOWNLOAD_CONCURRENCY` if you hit rate limits, and keep Node.js installed so yt-dlp can solve challenges.
 - **Audio quality is limited by the source.** Audio is transcoded to CBR MP3 at `MP3_BITRATE` (default 320 kbps), but the source is whatever YouTube serves for the matched video.
-- **Accounts and plans.** PlaylistDrop uses accounts for private libraries. Free is limited to 10 tracks per job; Pro is limited by `MAX_PLAYLIST_TRACKS` (200 by default). Paddle checkout must be configured before upgrades are available.
+- **No accounts.** PlaylistDrop is anonymous: there is no sign-up, sign-in, or subscription, and the library shows recent jobs for anyone using this deployment. Up to `MAX_PLAYLIST_TRACKS` (200 by default) tracks are accepted per job. The only optional payment surface is the Buy Me a Coffee support link.
 - **"Frontend not built" page.** If the root URL shows a 503 help page, run `cd frontend && npm install && npm run build` (or use the start script).
 - **MP3 files missing.** Jobs store files under `backend/data/media/jobs/<job-id>/`. Deleting that folder or changing `PLAYLISTDROP_DATA_DIR` makes old jobs unable to serve files; retry or delete those jobs.
 - **Long playlists take time.** Roughly 10–30 seconds per track depending on connection and concurrency. Progress and ETA are shown live on the job page.

@@ -1,8 +1,8 @@
 import { Link, useLocation } from "react-router-dom";
 import { Plus } from "lucide-react";
-import { useAccount } from "../AccountContext";
-import { planLabel } from "../api";
 import { cx } from "../utils";
+import { BuyMeACoffeeButton } from "./BuyMeACoffeeButton";
+import { GcashDonateButton } from "./GcashDonateButton";
 
 export function Brand({ compact = false }: { compact?: boolean }) {
   return (
@@ -23,7 +23,6 @@ export function Brand({ compact = false }: { compact?: boolean }) {
 
 export function SiteHeader() {
   const location = useLocation();
-  const { account } = useAccount();
   const onHome = location.pathname === "/";
 
   return (
@@ -33,26 +32,14 @@ export function SiteHeader() {
         <nav className="site-nav" aria-label="Primary">
           <Link to="/#how-it-works">How it works</Link>
           <Link to="/#library">Library</Link>
-          <Link to="/pricing">Plans</Link>
-          <Link to="/account" className="nav-account-link">
-            Account
-            {account && (
-              <span
-                className={cx(
-                  "header-plan-badge",
-                  account.is_pro && "header-plan-badge-pro",
-                )}
-              >
-                {planLabel(account.plan_code)}
-              </span>
-            )}
-          </Link>
         </nav>
         <div className="header-right">
           <span className="header-spec">
             <span className="header-spec-dot" aria-hidden="true" />
             MP3 · 320 kbps
           </span>
+          <BuyMeACoffeeButton />
+          <GcashDonateButton compact short />
           <Link to="/" className={cx("header-new", onHome && "header-new-home")}>
             <Plus size={16} aria-hidden="true" />
             New playlist
@@ -72,10 +59,18 @@ export function SiteFooter() {
           <p>Your playlist, offline in a click.</p>
         </div>
         <p className="footer-note">
-          Built for personal use. Download only music you have the right to use, and respect
-          the laws that apply where you live.
+          Use PlaylistDrop only with content you have the right to access and use.
         </p>
+        <nav className="footer-legal" aria-label="Legal">
+          <Link to="/terms">Terms</Link>
+          <Link to="/privacy">Privacy</Link>
+        </nav>
         <p className="footer-copy">© {new Date().getFullYear()} PlaylistDrop</p>
+      </div>
+      <div className="container footer-support">
+        <span>Enjoying PlaylistDrop? Support the developer.</span>
+        <BuyMeACoffeeButton compact />
+        <GcashDonateButton compact />
       </div>
     </footer>
   );

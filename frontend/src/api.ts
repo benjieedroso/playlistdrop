@@ -25,71 +25,16 @@ interface RequestOptions {
   signal?: AbortSignal;
 }
 
-export type PlanCode = "free" | "starter" | "pro" | "advanced";
-
-export interface AccountInfo {
-  id: number;
-  email: string;
-  is_pro: boolean;
-  plan_code: PlanCode;
-  max_tracks: number;
-  subscription_status: string;
-  subscription_period_end: string | null;
-  cancel_url: string;
-  free_max_tracks: number;
-  starter_max_tracks: number;
-  pro_max_tracks: number;
-  advanced_max_tracks: number;
-  free_retention_seconds: number;
-  pro_retention_seconds: number;
-  pro_keep_recent_jobs: number;
-  paddle: {
-    enabled: boolean;
-    environment: "sandbox" | "production";
-    client_token: string;
-    price_id: string;
-    custom_data: Record<string, string>;
-  };
-}
-
-export function planLabel(code: PlanCode): string {
-  switch (code) {
-    case "starter":
-      return "Starter";
-    case "pro":
-      return "Pro";
-    case "advanced":
-      return "Advanced";
-    default:
-      return "Free";
-  }
-}
-
-export interface PricingContext {
-  country?: string;
-  environment: "sandbox" | "production";
-  client_token: string;
-  price_ids: Record<"starter" | "pro" | "advanced", { month: string }>;
-}
-
-function csrfCookie(): string {
-  const match = document.cookie.match(/(?:^|; )csrftoken=([^;]*)/);
-  return match ? decodeURIComponent(match[1]) : "";
-}
-
 async function request<T>(path: string, options: RequestOptions = {}): Promise<T> {
   let response: Response;
   try {
     const method = options.method ?? "GET";
-    const unsafe = !["GET", "HEAD", "OPTIONS", "TRACE"].includes(method.toUpperCase());
-    const csrf = unsafe ? csrfCookie() : "";
     response = await fetch(`${API_BASE}${path}`, {
       method,
       credentials: "same-origin",
       headers: {
         Accept: "application/json",
         ...(options.body !== undefined ? { "Content-Type": "application/json" } : {}),
-        ...(csrf ? { "X-CSRFToken": csrf } : {}),
       },
       body: options.body !== undefined ? JSON.stringify(options.body) : undefined,
       signal: options.signal,
@@ -146,22 +91,6 @@ function errorMessage(error: unknown): string {
 }
 
 export const api = {
-  csrf: () => request<{ detail: string }>("/csrf/"),
-  account: (signal?: AbortSignal) => request<AccountInfo>("/account/", { signal }),
-  pricingContext: (signal?: AbortSignal) =>
-    request<PricingContext>("/billing/pricing-context/", { signal }),
-  register: (email: string, password: string) =>
-    request<AccountInfo>("/account/register/", {
-      method: "POST",
-      body: { email, password },
-    }),
-  login: (email: string, password: string) =>
-    request<AccountInfo>("/account/login/", {
-      method: "POST",
-      body: { email, password },
-    }),
-  logout: () => request<void>("/account/logout/", { method: "POST" }),
-
   health: (signal?: AbortSignal) => request<Health>("/health/", { signal }),
 
   resolvePlaylist: (url: string, signal?: AbortSignal) =>

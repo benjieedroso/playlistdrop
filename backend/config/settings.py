@@ -56,7 +56,6 @@ ALLOWED_HOSTS = env_list(
 INSTALLED_APPS = [
     "django.contrib.auth",
     "django.contrib.contenttypes",
-    "django.contrib.sessions",
     "django.contrib.staticfiles",
     "corsheaders",
     "rest_framework",
@@ -69,9 +68,7 @@ MIDDLEWARE = [
     # CORS preflight requests are answered before authentication is checked.
     "corsheaders.middleware.CorsMiddleware",
     "django.middleware.common.CommonMiddleware",
-    "django.contrib.sessions.middleware.SessionMiddleware",
     "django.middleware.csrf.CsrfViewMiddleware",
-    "django.contrib.auth.middleware.AuthenticationMiddleware",
 ]
 
 # Optional shared-password protection for public deployments. When both values
@@ -154,9 +151,7 @@ if not DEBUG and FRONTEND_DIST.exists():
 STATICFILES_DIRS = _static_dirs
 
 REST_FRAMEWORK = {
-    "DEFAULT_AUTHENTICATION_CLASSES": [
-        "rest_framework.authentication.SessionAuthentication",
-    ],
+    "DEFAULT_AUTHENTICATION_CLASSES": [],
     "DEFAULT_PERMISSION_CLASSES": ["rest_framework.permissions.AllowAny"],
     "UNAUTHENTICATED_USER": "django.contrib.auth.models.AnonymousUser",
     "DEFAULT_RENDERER_CLASSES": ["rest_framework.renderers.JSONRenderer"],
@@ -181,38 +176,6 @@ CONVERSION_CONCURRENCY = env_int("CONVERSION_CONCURRENCY", 10, minimum=1)
 JOB_RETENTION_SECONDS = env_int("JOB_RETENTION_SECONDS", 180, minimum=0)
 KEEP_RECENT_JOBS = env_int("KEEP_RECENT_JOBS", 2, minimum=0)
 JOB_CLEANUP_INTERVAL_SECONDS = env_int("JOB_CLEANUP_INTERVAL_SECONDS", 30, minimum=5)
-FREE_JOB_RETENTION_SECONDS = env_int(
-    "FREE_JOB_RETENTION_SECONDS", env_int("JOB_RETENTION_SECONDS", 180, minimum=0), minimum=0
-)
-FREE_KEEP_RECENT_JOBS = env_int(
-    "FREE_KEEP_RECENT_JOBS", env_int("KEEP_RECENT_JOBS", 2, minimum=0), minimum=0
-)
-PRO_JOB_RETENTION_SECONDS = env_int("PRO_JOB_RETENTION_SECONDS", 30 * 24 * 60 * 60, minimum=0)
-PRO_KEEP_RECENT_JOBS = env_int("PRO_KEEP_RECENT_JOBS", 100, minimum=1)
-FREE_MAX_PLAYLIST_TRACKS = env_int("FREE_MAX_PLAYLIST_TRACKS", 10, minimum=1)
-STARTER_MAX_PLAYLIST_TRACKS = env_int("STARTER_MAX_PLAYLIST_TRACKS", 50, minimum=1)
-PRO_MAX_PLAYLIST_TRACKS = env_int("PRO_MAX_PLAYLIST_TRACKS", 100, minimum=1)
-ADVANCED_MAX_PLAYLIST_TRACKS = env_int(
-    "ADVANCED_MAX_PLAYLIST_TRACKS", MAX_PLAYLIST_TRACKS, minimum=1
-)
-
-PADDLE_ENVIRONMENT = os.getenv("PADDLE_ENVIRONMENT", "").strip().lower()
-PADDLE_CLIENT_TOKEN = os.getenv(
-    "PADDLE_CLIENT_TOKEN", os.getenv("PADDLE_CLIENT_SIDE_TOKEN", "")
-).strip()
-PADDLE_PRICE_ID = os.getenv("PADDLE_PRICE_ID", "").strip()
-PADDLE_WEBHOOK_SECRET = os.getenv("PADDLE_WEBHOOK_SECRET", "").strip()
-PADDLE_PRICE_IDS = {
-    "starter": {"month": os.getenv("PADDLE_PRICE_STARTER_MONTH", "").strip()},
-    "pro": {"month": os.getenv("PADDLE_PRICE_PRO_MONTH", "").strip()},
-    "advanced": {"month": os.getenv("PADDLE_PRICE_ADVANCED_MONTH", "").strip()},
-}
-PADDLE_PRICE_PLAN_MAP = {
-    price_id: plan
-    for plan, intervals in PADDLE_PRICE_IDS.items()
-    for price_id in intervals.values()
-    if price_id
-}
 
 SESSION_COOKIE_HTTPONLY = True
 SESSION_COOKIE_SAMESITE = "Lax"

@@ -13,7 +13,6 @@ from django.http import FileResponse, JsonResponse, StreamingHttpResponse
 from django.utils import timezone
 from django.utils.http import content_disposition_header
 from rest_framework import status
-from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
 from rest_framework.views import APIView
 from zipstream import ZipStream
@@ -83,11 +82,8 @@ def _job_detail(job_id) -> Job:
         raise _job_not_found() from exc
 
 
-def _get_job(job_id, owner=None) -> Job:
-    jobs = Job.objects.filter(pk=job_id)
-    if owner is not None:
-        jobs = jobs.filter(owner=owner)
-    job = jobs.first()
+def _get_job(job_id) -> Job:
+    job = Job.objects.filter(pk=job_id).first()
     if job is None:
         raise _job_not_found()
     return job
@@ -98,8 +94,8 @@ def _reconcile(job: Job) -> Job:
     return job
 
 
-def _open_job(job_id, owner=None) -> Job:
-    job = _get_job(job_id, owner=owner)
+def _open_job(job_id) -> Job:
+    job = _get_job(job_id)
     _reconcile(job)
     return _job_detail(job.pk)
 
@@ -182,11 +178,9 @@ class ResolvePlaylistView(APIView):
 
 
 class JobListCreateView(APIView):
-    permission_classes = [IsAuthenticated]
-
     def get(self, request):
         runner = get_runner()
-        jobs = list(Job.objects.filter(owner=request.user).order_by("-created_at")[:100])
+        jobs = list(Job.objects.order_by("-created_at")[:30])
         for job in jobs:
             if job.status in ACTIVE_JOB_STATUSES:
                 try:
@@ -204,17 +198,10 @@ class JobListCreateView(APIView):
                 code="playlist_empty",
                 status_code=422,
             )
-        subscription = getattr(request.user, "subscription", None)
-        is_pro = bool(subscription and subscription.is_pro)
-        track_limit = (
-            subscription.max_tracks
-            if is_pro
-            else min(settings.FREE_MAX_PLAYLIST_TRACKS, settings.MAX_PLAYLIST_TRACKS)
-        )
-        if len(tracks_data) > track_limit:
+        if len(tracks_data) > settings.MAX_PLAYLIST_TRACKS:
             raise ApiError(
                 f"This playlist has {len(tracks_data)} tracks, but PlaylistDrop is limited "
-                f"to {track_limit} tracks per job on your current plan.",
+                f"to {settings.MAX_PLAYLIST_TRACKS} tracks per job.",
                 code="playlist_too_large",
                 status_code=422,
             )
@@ -222,7 +209,6 @@ class JobListCreateView(APIView):
         runner = get_runner()
         with transaction.atomic():
             job = Job.objects.create(
-                owner=request.user,
                 playlist_url=playlist["url"],
                 playlist_id=playlist["id"],
                 playlist_name=playlist["name"],
@@ -273,14 +259,12 @@ class JobListCreateView(APIView):
 
 
 class JobDetailView(APIView):
-    permission_classes = [IsAuthenticated]
-
     def get(self, request, job_id):
-        job = _open_job(job_id, owner=request.user)
+        job = _open_job(job_id)
         return Response(JobDetailSerializer(job).data)
 
     def delete(self, request, job_id):
-        job = _open_job(job_id, owner=request.user)
+        job = _open_job(job_id)
         if job.status in ACTIVE_JOB_STATUSES:
             raise ApiError(
                 "Stop the job before deleting it.",
@@ -293,10 +277,8 @@ class JobDetailView(APIView):
 
 
 class JobCancelView(APIView):
-    permission_classes = [IsAuthenticated]
-
     def post(self, request, job_id):
-        job = _open_job(job_id, owner=request.user)
+        job = _open_job(job_id)
         if job.status not in ACTIVE_JOB_STATUSES:
             raise ApiError(
                 "This job has already finished.",
@@ -322,10 +304,8 @@ class JobCancelView(APIView):
 class JobRetryView(APIView):
     """Retry every failed/cancelled track, or resume a cancelled job."""
 
-    permission_classes = [IsAuthenticated]
-
     def post(self, request, job_id):
-        job = _open_job(job_id, owner=request.user)
+        job = _open_job(job_id)
         if job.status in ACTIVE_JOB_STATUSES:
             raise ApiError(
                 "This job is still running.",
@@ -378,12 +358,8 @@ class JobRetryView(APIView):
 class TrackRetryView(APIView):
     """Retry a single failed/cancelled track inside a finished job."""
 
-    permission_classes = [IsAuthenticated]
-
     def post(self, request, track_id):
-        track = Track.objects.select_related("job").filter(
-            pk=track_id, job__owner=request.user
-        ).first()
+        track = Track.objects.select_related("job").filter(pk=track_id).first()
         if track is None:
             raise _track_not_found()
         job = _reconcile(track.job)
@@ -442,12 +418,8 @@ class TrackRetryView(APIView):
 
 
 class TrackDownloadView(APIView):
-    permission_classes = [IsAuthenticated]
-
     def get(self, request, track_id):
-        track = Track.objects.select_related("job").filter(
-            pk=track_id, job__owner=request.user
-        ).first()
+        track = Track.objects.select_related("job").filter(pk=track_id).first()
         if track is None:
             raise _track_not_found()
         if track.status != TrackStatus.COMPLETED or not track.filename:
@@ -481,10 +453,8 @@ class TrackDownloadView(APIView):
 class JobDownloadView(APIView):
     """Stream a ZIP of every finished MP3 in the job (no temp archive needed)."""
 
-    permission_classes = [IsAuthenticated]
-
     def get(self, request, job_id):
-        job = _get_job(job_id, owner=request.user)
+        job = _get_job(job_id)
         tracks = list(
             Track.objects.filter(job=job, status=TrackStatus.COMPLETED).order_by("position")
         )
